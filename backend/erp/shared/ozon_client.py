@@ -245,13 +245,13 @@ def search_attribute_values(
         return cached
 
     result = _call_ozon_api(
-        "/v1/description-category/attribute/values",
+        "/v1/description-category/attribute/values/search",
         {
             "description_category_id": description_category_id,
             "type_id": type_id,
             "attribute_id": attribute_id,
             "language": language,
-            "query": query,
+            "value": query,
             "limit": limit,
         },
         client_id,

@@ -1757,12 +1757,29 @@ def build_ozon_product_item(product, store_id=None, schema=None, currency_code=N
     # 必填与高频合规属性强化（对齐真实上架成功结构）
     existing_attr_ids = {a.get('id') for a in product_attrs if isinstance(a, dict) and a.get('id')}
 
-    # 1. 属性 4191: 描述全文
+    # 1. 属性 8229: 类型 (Тип) - Ozon 核心类目类型属性，字典值等于 type_id
+    t_id = product.get('typeId') or product.get('type_id')
+    if t_id and 8229 not in existing_attr_ids:
+        try:
+            product_attrs.append({'id': 8229, 'name': 'Тип', 'dictionary_value_id': int(t_id)})
+            existing_attr_ids.add(8229)
+        except (ValueError, TypeError):
+            pass
+
+    # 2. 属性 85: 品牌 (Бренд) - 无品牌统一填 126745801 (Нет бренда)
+    brand_val = str(product.get('brand') or '').strip()
+    if 85 not in existing_attr_ids:
+        if _is_no_brand_value(brand_val):
+            product_attrs.append({'id': 85, 'name': 'Бренд', 'dictionary_value_id': 126745801})
+            existing_attr_ids.add(85)
+
+    # 3. 属性 4191: 描述全文
     desc_text = str(product.get('description') or product.get('ai_description') or '').strip()
     if desc_text and 4191 not in existing_attr_ids:
         product_attrs.append({'id': 4191, 'name': 'Описание', 'value': desc_text})
+        existing_attr_ids.add(4191)
 
-    # 2. 属性 23171: 标签 / hashtags
+    # 4. 属性 23171: 标签 / hashtags
     tags_val = product.get('hashtags') or product.get('tags') or product.get('tagList')
     if tags_val and 23171 not in existing_attr_ids:
         if isinstance(tags_val, (list, tuple)):
@@ -1771,17 +1788,20 @@ def build_ozon_product_item(product, store_id=None, schema=None, currency_code=N
             tag_text = str(tags_val).strip()
         if tag_text:
             product_attrs.append({'id': 23171, 'name': 'Хештеги', 'value': tag_text})
+            existing_attr_ids.add(23171)
 
-    # 3. 属性 9048: 型号名（纯西里尔/拉丁字符）
+    # 5. 属性 9048: 型号名（纯西里尔/拉丁字符）
     if 9048 not in existing_attr_ids:
         import hashlib
         sku_seed = str(first_sku_code or product.get('id') or 'model')
         h = hashlib.md5(sku_seed.encode('utf-8')).hexdigest()[:8].upper()
         product_attrs.append({'id': 9048, 'name': 'Название модели', 'value': f'MOD-{h}'})
+        existing_attr_ids.add(9048)
 
-    # 4. 属性 4389: 原产国（中国 = 90296 Китай）
+    # 6. 属性 4389: 原产国（中国 = 90296 Китай）
     if 4389 not in existing_attr_ids:
         product_attrs.append({'id': 4389, 'name': 'Страна-изготовитель', 'dictionary_value_id': 90296})
+        existing_attr_ids.add(4389)
 
     if currency_code is None:
         currency_code = _get_store_currency(schema.session, store_id) or _default_currency()
@@ -2046,26 +2066,49 @@ def prefill_required_attributes(product, schema=None):
         attr_name_lower = attr_name.lower()
         attr_name_zh_lower = attr_name_zh.lower()
 
-        is_brand_attr = any(kw in attr_name_lower or kw in attr_name_zh_lower for kw in BRAND_KEYWORDS)
+        # 1. 属性 8229: 类型 (Тип)
+        if attr_id == 8229 or any(kw in attr_name_lower for kw in ('тип', 'тип товара')):
+            t_id = product.get('typeId') or product.get('type_id') or type_id
+            if t_id:
+                try:
+                    prefilled_attrs.append({
+                        'id': 8229,
+                        'name': attr_name_zh or 'Тип',
+                        'dictionary_value_id': int(t_id),
+                        '_prefilled': True,
+                    })
+                    prefilled_count += 1
+                    continue
+                except (ValueError, TypeError):
+                    pass
+
+        # 2. 属性 85: 品牌 (Бренд)
+        is_brand_attr = attr_id == 85 or any(kw in attr_name_lower or kw in attr_name_zh_lower for kw in BRAND_KEYWORDS)
         if is_brand_attr:
             if any(any(kw in n for kw in BRAND_KEYWORDS) for n in existing_attr_names):
                 continue
             product_brand = (product.get('brand') or '').strip()
-            if not _is_no_brand_value(product_brand):
+            if _is_no_brand_value(product_brand):
+                prefilled_attrs.append({
+                    'id': 85,
+                    'name': attr_name_zh or 'Бренд',
+                    'dictionary_value_id': 126745801,
+                    '_prefilled': True,
+                })
+                prefilled_count += 1
                 continue
-
-        is_model_attr = any(
-            keyword.lower() in (attr_name + ' ' + attr_name_zh).lower()
-            for keyword in _MODEL_ATTR_KEYWORDS
-        )
-        if is_brand_attr or is_model_attr:
             default_val = resolve_default_value(attr_name, attr_name_zh, product)
         else:
-            default_val = None
+            is_model_attr = any(
+                keyword.lower() in (attr_name + ' ' + attr_name_zh).lower()
+                for keyword in _MODEL_ATTR_KEYWORDS
+            )
+            if is_model_attr:
+                default_val = resolve_default_value(attr_name, attr_name_zh, product)
+            else:
+                default_val = None
 
         if default_val:
-            if is_brand_attr and existing_brand_value:
-                default_val = existing_brand_value
             prefilled_attrs.append({
                 'id': attr_id,
                 'name': attr_name_zh,

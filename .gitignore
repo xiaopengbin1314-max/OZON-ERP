@@ -13,6 +13,8 @@ backend/data/cache/
 backend/data/cache_tmp/
 backend/data/backup_*/
 backend/data/*.db
+backend/data/uploads/
+backend/data/gallery/
 backend/uploads/
 
 # 密钥与本地环境
@@ -44,3 +46,8 @@ dist/
 
 # Local reference extension source; never publish to this repository
 /maozi-plugin-2.4.3/
+
+# 方案A 新底盘
+.venv/
+.pytest_cache/
+frontend-vue/dist/

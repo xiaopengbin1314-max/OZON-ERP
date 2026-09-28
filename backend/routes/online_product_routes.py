@@ -761,10 +761,10 @@ def update_online_product_stock(item_id):
     if not client_id:
         return error_response("未配置 Ozon API 凭证", 401)
 
-    # 推送到 Ozon
+    # 推送到 Ozon（/v2/products/stocks 需要 warehouse_id；缺省时由服务层取该店第一个仓库）
     stock_item = {
         'offer_id': str(offer_id),
-        'stock': {'present': stock_val, 'reserved': 0},
+        'stock': stock_val,
     }
 
     try:

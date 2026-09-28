@@ -1,0 +1,121 @@
+"""GeekOzon ERP 新底盘入口：registry 驱动的模块化单体。
+
+与旧 Flask（backend/app.py，端口 5000）并行运行，互不影响。
+"""
+from __future__ import annotations
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from .core.config import APP_VERSION, FRONTEND_DIST_DIR, UPLOAD_DIR
+from .core.database import session_scope
+from .core.jobs import jobs
+from .modules.registry import get_modules
+
+app = FastAPI(title="GeekOzon ERP", version=APP_VERSION)
+modules = get_modules()
+for module in modules:
+    jobs.register_executor(module.key, module.worker_count)
+    app.include_router(module.router)
+
+
+@app.on_event("startup")
+def _start_publish_poller() -> None:
+    """后台定时轮询处理中的发布任务。
+
+    老版 Flask 有 60 秒轮询线程（app.py:1073），新版此前缺失，导致任务提交后
+    若无人点「刷新状态」就永远停在 processing；重启后更是无人认领。这里补回。
+    """
+    import threading
+    import time
+
+    def _loop() -> None:
+        # 启动后先等一会，避开冷启动阶段的其它初始化
+        time.sleep(30)
+        while True:
+            try:
+                from .modules.publish import service as publish_service
+
+                with session_scope() as session:
+                    publish_service.refresh_processing_tasks(session, limit=100)
+            except Exception as exc:  # noqa: BLE001 - 轮询线程不能因单次失败退出
+                print(f"[发布轮询] 本轮刷新失败: {exc}")
+            time.sleep(60)
+
+    threading.Thread(target=_loop, name="publish-poller", daemon=True).start()
+
+# 浏览器扩展（MV3）与本地开发前端均从不同 origin 直连，沿用旧后端的全放行策略
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# 商品图托管目录（发布转存后的图片，Ozon 需可访问）
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
+
+if (FRONTEND_DIST_DIR / "assets").is_dir():
+    app.mount("/assets", StaticFiles(directory=FRONTEND_DIST_DIR / "assets"), name="vue-assets")
+
+
+@app.middleware("http")
+async def disable_frontend_cache(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/assets/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.get("/api/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/api/modules")
+def list_modules() -> dict[str, object]:
+    return {"modules": [module.public_info() for module in modules]}
+
+
+@app.get("/api/v1/capabilities")
+def list_api_capabilities() -> dict[str, object]:
+    """统一能力清单：从 registry 自动发现所有模块及其 API 操作。
+
+    供外部系统 / agent / n8n 等发现能力，无需在入口写任何模块特判。
+    """
+    return {
+        "api_version": "v1",
+        "scope": "local",
+        "authentication": "not_configured",
+        "modules": [module.api_info() for module in modules],
+    }
+
+
+@app.get("/api/jobs")
+def list_jobs() -> dict[str, object]:
+    return {"jobs": jobs.list()}
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job(job_id: str) -> dict[str, object]:
+    job = jobs.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return job
+
+
+@app.get("/{frontend_path:path}")
+def index(frontend_path: str) -> FileResponse:
+    index_file = FRONTEND_DIST_DIR / "index.html"
+    if not index_file.is_file():
+        raise HTTPException(
+            status_code=404, detail="前端未构建：请先在 frontend-vue 目录执行 npm run build"
+        )
+    candidate = FRONTEND_DIST_DIR / frontend_path
+    if frontend_path and candidate.is_file() and candidate.is_relative_to(FRONTEND_DIST_DIR):
+        return FileResponse(candidate)
+    return FileResponse(index_file)

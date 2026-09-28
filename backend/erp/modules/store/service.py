@@ -1,0 +1,476 @@
+"""店铺管理服务。
+
+自旧 models/account.py（Store 部分）+ store_routes.py 平移：
+- API Key 加密存储（enc$v1$），响应统一掩码；
+- Cookie 绑定（扩展回连）自动建店/更新；
+- 提供 Ozon 凭据 provider（ozon_client 的凭据接缝）。
+"""
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.orm import Session
+
+from ...shared.security import decrypt_secret, encrypt_secret
+from .models import Store
+
+
+class StoreError(ValueError):
+    """业务错误，router 层转为 HTTP 4xx。"""
+
+
+def store_dict(store: Store, mask_key: bool = True) -> dict[str, Any]:
+    """行转前端字典：布尔/驼峰转换 + api_key 掩码（与旧响应结构一致）。"""
+    data = {
+        "id": store.id,
+        "storeId": store.store_id,
+        "alias": store.alias,
+        "currency": store.currency,
+        "storeGroup": store.store_group,
+        "notifyOn": bool(store.notify_on),
+        "authType": "API授权" if store.auth_type == "api" else "Cookie授权",
+        "authStatus": store.auth_status,
+        "authTime": store.auth_time,
+        "todayLimit": store.today_limit,
+        "keyExpiresAt": store.key_expires_at,
+        "dailyListingRemain": store.daily_listing_remain,
+        "totalListingRemain": store.total_listing_remain,
+        "warehouseCount": store.warehouse_count,
+        "balanceAmount": store.balance_amount,
+        "balancePeriod": store.balance_period,
+        "metricsFetchedAt": store.metrics_fetched_at,
+        "metricsError": store.metrics_error,
+        "accountId": store.account_id,
+        "clientId": store.client_id,
+        "sellerCookies": store.seller_cookies,
+        "createdAt": store.created_at.isoformat(sep=" ", timespec="seconds") if store.created_at else None,
+        "updatedAt": store.updated_at.isoformat(sep=" ", timespec="seconds") if store.updated_at else None,
+    }
+    if mask_key:
+        data["hasApiKey"] = bool(store.api_key)
+        data["apiKey"] = "******" if store.api_key else ""
+    else:
+        data["apiKey"] = store.api_key
+    return data
+
+
+def find_by_id(session: Session, store_pk: int) -> Store | None:
+    return session.get(Store, store_pk)
+
+
+def find_by_store_id(session: Session, store_id: Any) -> Store | None:
+    """按 Ozon 店铺 ID 查店。
+
+    store_id 列是 varchar，直接拿 int 去比会让 PG 报
+    「character varying = integer 操作符不存在」，所以统一转字符串再查
+    （调用方常从 query / JSON 里拿到 int）。
+    """
+    if store_id in (None, ""):
+        return None
+    return session.scalar(select(Store).where(Store.store_id == str(store_id).strip()))
+
+
+def resolve_store(session: Session, store_ref: Any) -> Store | None:
+    """按"本地主键或 Ozon 店铺 ID"解析店铺。
+
+    老采集页选店弹窗回传的是 Ozon 店铺 ID 字符串（collect.js:4697
+    `s.store_id || s.storeId || s.id`），Vue 页面传的是本地主键。两种标识
+    都必须支持，否则会把字符串硬转 int 匹配到错误的店铺行。
+    """
+    if store_ref in (None, ""):
+        return None
+    ref = str(store_ref).strip()
+    if not ref:
+        return None
+    # 先按 Ozon 店铺 ID（字符串）匹配，这是老前端的语义
+    store = find_by_store_id(session, ref)
+    if store:
+        return store
+    if ref.isdigit():
+        return find_by_id(session, int(ref))
+    return None
+
+
+def find_all(
+    session: Session,
+    account_id: int | None = None,
+    auth_status: str | None = None,
+    store_group: str | None = None,
+    keyword: str | None = None,
+) -> list[Store]:
+    stmt = select(Store).order_by(Store.id.asc())
+    if account_id:
+        stmt = stmt.where(Store.account_id == account_id)
+    if auth_status:
+        stmt = stmt.where(Store.auth_status == auth_status)
+    if store_group:
+        stmt = stmt.where(Store.store_group == store_group)
+    if keyword:
+        like = f"%{keyword}%"
+        stmt = stmt.where((Store.alias.ilike(like)) | (Store.store_id.ilike(like)))
+    return list(session.scalars(stmt))
+
+
+def create_store(session: Session, **kwargs: Any) -> Store:
+    store_id = str(kwargs.get("store_id") or "").strip()
+    alias = str(kwargs.get("alias") or "").strip()
+    if not store_id:
+        raise StoreError("店铺ID不能为空")
+    if not alias:
+        raise StoreError("店铺别名不能为空")
+    if find_by_store_id(session, store_id):
+        raise StoreError(f"店铺ID {store_id} 已存在")
+
+    api_key = kwargs.get("api_key")
+    store = Store(
+        store_id=store_id,
+        alias=alias,
+        currency=kwargs.get("currency") or "RUB",
+        store_group=kwargs.get("store_group") or "默认",
+        notify_on=1 if kwargs.get("notify_on") else 0,
+        auth_type="api" if kwargs.get("auth_type", "api") == "api" else "cookie",
+        client_id=kwargs.get("client_id") or None,
+        api_key=encrypt_secret(api_key) if api_key else None,
+        auth_status=kwargs.get("auth_status") or "pending",
+        auth_time=kwargs.get("auth_time"),
+        account_id=kwargs.get("account_id"),
+    )
+    session.add(store)
+    session.flush()
+    return store
+
+
+UPDATE_FIELDS = (
+    "alias",
+    "currency",
+    "store_group",
+    "notify_on",
+    "auth_type",
+    "client_id",
+    "auth_status",
+    "auth_time",
+    "today_limit",
+    "account_id",
+)
+
+
+def update_store(session: Session, store_pk: int, updates: dict[str, Any]) -> Store:
+    store = find_by_id(session, store_pk)
+    if not store:
+        raise StoreError("店铺不存在")
+
+    api_key = updates.get("api_key")
+    if api_key:  # 掩码占位符/空值不改密钥
+        store.api_key = encrypt_secret(str(api_key))
+
+    for field in UPDATE_FIELDS:
+        if field not in updates:
+            continue
+        value = updates[field]
+        if field == "notify_on":
+            store.notify_on = 1 if value else 0
+        elif field == "auth_type":
+            store.auth_type = "api" if value in ("api", "API授权") else "cookie"
+        elif field == "today_limit":
+            store.today_limit = int(value or 0)
+        elif field == "account_id":
+            store.account_id = int(value) if value else None
+        else:
+            setattr(store, field, value)
+    session.flush()
+    return store
+
+
+def delete_store(session: Session, store_pk: int) -> None:
+    store = find_by_id(session, store_pk)
+    if not store:
+        raise StoreError("店铺不存在")
+    session.delete(store)
+    session.flush()
+
+
+def batch_update_group(session: Session, ids: list[int], group: str) -> None:
+    session.execute(update(Store).where(Store.id.in_(ids)).values(store_group=group))
+
+
+def batch_update_currency(session: Session, ids: list[int], currency: str) -> None:
+    session.execute(update(Store).where(Store.id.in_(ids)).values(currency=currency))
+
+
+def batch_delete(session: Session, ids: list[int]) -> None:
+    session.execute(delete(Store).where(Store.id.in_(ids)))
+
+
+def get_groups(session: Session) -> list[str]:
+    rows = session.scalars(
+        select(Store.store_group).distinct().order_by(Store.store_group.asc())
+    ).all()
+    groups = [g for g in rows if g]
+    if "默认" not in groups:
+        groups.insert(0, "默认")
+    return groups
+
+
+def refresh_auth(session: Session, store_pk: int) -> None:
+    store = find_by_id(session, store_pk)
+    if not store:
+        raise StoreError("店铺不存在")
+    store.auth_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    store.auth_status = "active"
+    session.flush()
+
+
+def set_seller_cookies(session: Session, cookies_data: Any) -> dict[str, Any]:
+    """扩展回连：保存 seller.ozon.ru Cookie，自动建店/更新（对齐旧 /stores/set_cookies）。"""
+    if isinstance(cookies_data, str):
+        try:
+            cookies = json.loads(cookies_data)
+        except json.JSONDecodeError:
+            raise StoreError("cookies 格式无效") from None
+    else:
+        cookies = cookies_data
+    if not isinstance(cookies, list) or not cookies:
+        raise StoreError("cookies 列表为空")
+
+    company_id = ""
+    for c in cookies:
+        if isinstance(c, dict) and c.get("name") == "sc_company_id":
+            company_id = str(c.get("value", ""))
+            break
+    if not company_id:
+        raise StoreError("未在 Cookie 中找到 sc_company_id，请确认已登录 seller.ozon.ru")
+
+    cookies_str = cookies_data if isinstance(cookies_data, str) else json.dumps(cookies, ensure_ascii=False)
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    store = find_by_store_id(session, company_id)
+    if store:
+        store.seller_cookies = cookies_str
+        store.auth_type = "cookie"
+        store.auth_status = "active"
+        store.auth_time = now
+        store_pk = store.id
+    else:
+        store = Store(
+            store_id=company_id,
+            alias=f"Ozon-{company_id[:6]}",
+            currency="RUB",
+            auth_type="cookie",
+            auth_status="active",
+            auth_time=now,
+            seller_cookies=cookies_str,
+        )
+        session.add(store)
+        session.flush()
+        store_pk = store.id
+
+    return {"storeId": company_id, "storePk": store_pk, "cookieCount": len(cookies)}
+
+
+def get_default_currency(session: Session) -> str | None:
+    """第一个 active 店铺的币种（旧 _get_store_currency 的权威来源）。"""
+    store = session.scalar(
+        select(Store)
+        .where(Store.auth_status == "active", Store.currency.is_not(None))
+        .order_by(Store.id.asc())
+        .limit(1)
+    )
+    return store.currency if store else None
+
+
+def get_store_credentials(session: Session, store_id: Any = None) -> tuple[str | None, str | None]:
+    """Ozon API 凭据：优先指定店铺，否则第一个 active 且配置了密钥的店铺。
+
+    store_id 两种标识都认（本地主键或 Ozon 店铺 ID），与 resolve_store 一致：
+    调用方有的传 Ozon ID（老前端），有的传本地主键（发布任务落库的是主键），
+    只认一种会让另一种静默取不到凭据。
+    """
+    if store_id not in (None, ""):
+        store = resolve_store(session, store_id)
+    else:
+        store = session.scalar(
+            select(Store)
+            .where(
+                Store.auth_status == "active",
+                Store.client_id.is_not(None),
+                Store.api_key.is_not(None),
+            )
+            .order_by(Store.id.asc())
+            .limit(1)
+        )
+    if not store:
+        return None, None
+
+    client_id = store.client_id or store.store_id
+    api_key = decrypt_secret(store.api_key)
+    if not client_id or not api_key:
+        return None, None
+    return str(client_id), api_key
+
+
+def register_credentials_provider() -> None:
+    """把 DB 版凭据 provider 注册到 ozon_client（在应用启动时调用）。"""
+    from ...core.database import session_scope
+    from ...shared import ozon_client
+
+    def provider(store_id: str | None = None) -> tuple[str | None, str | None]:
+        with session_scope() as session:
+            return get_store_credentials(session, store_id)
+
+    ozon_client.register_credentials_provider(provider)
+
+
+def count_stores(session: Session) -> int:
+    return int(session.scalar(select(func.count()).select_from(Store)) or 0)
+
+
+def import_stores(session: Session, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """批量导入店铺（对应 BCS“批量导入店铺”）。
+
+    每行字段：name（店铺名称）/ clientId / apiKey / currency（留空按 RUB）。
+    Client ID 已存在则用文件信息覆盖（与 BCS 语义一致）；逐行校验，失败不中断其余。
+    这里只做本地入库，不逐家调用 Ozon 校验（避免批量时外部依赖拖慢/失败）。
+    """
+    added = updated = 0
+    failed: list[dict[str, Any]] = []
+    for index, row in enumerate(rows, start=1):
+        name = str(row.get("name") or "").strip()
+        client_id = str(row.get("clientId") or "").strip()
+        api_key = str(row.get("apiKey") or "").strip()
+        currency = str(row.get("currency") or "").strip().upper() or "RUB"
+        if not name:
+            failed.append({"row": index, "reason": "店铺名称为空"})
+            continue
+        if not client_id.isdigit():
+            failed.append({"row": index, "reason": "Client ID 必须是数字"})
+            continue
+        if not api_key:
+            failed.append({"row": index, "reason": "API Key 为空"})
+            continue
+        existing = find_by_store_id(session, client_id)
+        try:
+            if existing:
+                existing.alias = name
+                existing.currency = currency
+                existing.client_id = client_id
+                existing.api_key = encrypt_secret(api_key)
+                existing.auth_status = "active"
+                updated += 1
+            else:
+                session.add(Store(
+                    store_id=client_id, alias=name, currency=currency, store_group="默认",
+                    auth_type="api", client_id=client_id, api_key=encrypt_secret(api_key),
+                    auth_status="active", today_limit=0,
+                ))
+                added += 1
+            session.flush()
+        except Exception as exc:  # noqa: BLE001
+            failed.append({"row": index, "reason": str(exc)[:150]})
+    return {"added": added, "updated": updated, "failed": failed}
+
+
+def _remain(section: Any) -> int | None:
+    """额度剩余 = max(0, limit - usage)；只有 limit 时按 limit 算。"""
+    if not isinstance(section, dict):
+        return None
+    limit = section.get("limit")
+    usage = section.get("usage")
+    if isinstance(limit, (int, float)) and isinstance(usage, (int, float)):
+        return max(0, int(limit) - int(usage))
+    if isinstance(limit, (int, float)):
+        return int(limit)
+    return None
+
+
+def _half_month_period(today):
+    """Ozon 现金流按半月账期：1~15 日、16 日~月末。"""
+    from datetime import date as _date, timedelta
+    first = today.replace(day=1)
+    mid = first + timedelta(days=14)
+    if today.day > 15:
+        nxt = (first + timedelta(days=32)).replace(day=1)
+        return mid, nxt - timedelta(days=1)
+    return first, mid
+
+
+def _parse_expires_at(body: dict[str, Any]) -> str | None:
+    value = body.get("expires_at") if isinstance(body, dict) else None
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        from datetime import datetime as _dt
+        return _dt.fromisoformat(value.replace("Z", "+00:00")).date().isoformat()
+    except ValueError:
+        return value[:10] or None
+
+
+def fetch_store_metrics(session: Session, store_pk: int) -> dict[str, Any]:
+    """用店铺自己的 api_key 直连 Ozon 官方接口，取密钥过期/上品额度/仓库数/余额。
+
+    与 BCS 店铺管理的指标口径一致，但不依赖 BCS 云端。各项独立容错，
+    任一项失败不影响其余；结果缓存到店铺行，页面直接读缓存。
+    """
+    from datetime import datetime as _dt, date as _date
+    from ...shared import ozon_client
+
+    store = session.get(Store, store_pk)
+    if store is None:
+        raise StoreError("店铺不存在")
+    client_id = store.client_id or store.store_id
+    api_key = decrypt_secret(store.api_key) if store.api_key else None
+    if not client_id or not api_key:
+        raise StoreError("店铺缺少有效的 API 凭证，无法获取指标")
+
+    errors: dict[str, str] = {}
+
+    try:
+        store.key_expires_at = _parse_expires_at(ozon_client.get_key_expiry(client_id=client_id, api_key=api_key))
+    except Exception as exc:  # noqa: BLE001
+        errors["key_expires_at"] = str(exc)[:200]
+
+    try:
+        body = ozon_client.get_product_limit(client_id=client_id, api_key=api_key)
+        data = body.get("data") if isinstance(body.get("data"), dict) else body
+        store.daily_listing_remain = _remain(data.get("daily_create"))
+        store.total_listing_remain = _remain(data.get("total"))
+    except Exception as exc:  # noqa: BLE001
+        errors["listing_quota"] = str(exc)[:200]
+
+    try:
+        count = 0
+        cursor = ""
+        for _ in range(50):
+            body = ozon_client.list_warehouses(client_id=client_id, api_key=api_key, cursor=cursor)
+            warehouses = body.get("warehouses")
+            if isinstance(warehouses, list):
+                count += sum(1 for item in warehouses if isinstance(item, dict)
+                             and str(item.get("status") or "").strip().lower() == "created")
+            cursor = str(body.get("cursor") or "")
+            if not body.get("has_next") or not cursor:
+                break
+        store.warehouse_count = count
+    except Exception as exc:  # noqa: BLE001
+        errors["warehouse_count"] = str(exc)[:200]
+
+    try:
+        period_from, period_to = _half_month_period(_date.today())
+        body = ozon_client.list_cash_flow(f"{period_from.isoformat()}T00:00:00.000Z",
+                                          f"{period_to.isoformat()}T23:59:59.000Z",
+                                          client_id=client_id, api_key=api_key)
+        result = body.get("result") if isinstance(body, dict) else None
+        details = result.get("details") if isinstance(result, dict) else None
+        if isinstance(details, list) and details and isinstance(details[0], dict):
+            end = details[0].get("end_balance_amount")
+            if isinstance(end, (int, float)):
+                store.balance_amount = float(end)
+            store.balance_period = f"{period_from.isoformat()}~{period_to.isoformat()}"
+    except Exception as exc:  # noqa: BLE001
+        errors["balance"] = str(exc)[:200]
+
+    store.metrics_fetched_at = _dt.now().isoformat(sep=" ", timespec="seconds")
+    store.metrics_error = "; ".join(f"{key}: {value}" for key, value in errors.items()) or None
+    session.flush()
+    return store_dict(store)

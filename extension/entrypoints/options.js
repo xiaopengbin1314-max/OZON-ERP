@@ -9,7 +9,7 @@
   const ApiClient = G.core.ApiClient;
 
   const DEFAULTS = {
-    apiBaseUrl: 'http://localhost:5000',
+    apiBaseUrl: 'http://127.0.0.1:5001',
     blackPriceRatio: 0.95,
     exchangeRate: 12.5,
     profitMargin: 1.3,
@@ -60,13 +60,13 @@
   async function testConnection() {
     const base = document.getElementById('apiBaseUrl').value.replace(/\/+$/, '');
     try {
-      const resp = await fetch(base + '/api/config/pricing', { method: 'GET' });
+      const resp = await fetch(base + '/api/pricing/config', { method: 'GET' });
       if (resp.ok) {
         const json = await resp.json();
         showToast('连接成功', 'success');
-        // 同步后端定价配置到表单
-        if (json && json.data) {
-          const d = json.data;
+        // 同步后端定价配置到表单（新后端返回扁平 JSON，旧后端是 {data:...} 包装）
+        if (json && typeof json === 'object') {
+          const d = json.data || json;
           if (d.exchangeRateCnyToRub != null) document.getElementById('exchangeRate').value = d.exchangeRateCnyToRub;
           if (d.profitMargin != null) document.getElementById('profitMargin').value = d.profitMargin;
           if (d.oldPriceRatio != null) document.getElementById('oldPriceRatio').value = d.oldPriceRatio;

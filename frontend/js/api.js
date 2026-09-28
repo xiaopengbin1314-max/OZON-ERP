@@ -152,6 +152,16 @@ const Api = (() => {
     return request(`/api/publish/${taskId}/status`);
   }
 
+  /** 按店铺拉取 Ozon 仓库列表（批量上架选仓库用） */
+  function getPublishWarehouses(storeId) {
+    return request(`/api/publish/warehouses?storeId=${encodeURIComponent(storeId)}`);
+  }
+
+  /** 按店铺拉取上品额度 */
+  function getPublishLimits(storeId) {
+    return request(`/api/publish/limits?storeId=${encodeURIComponent(storeId)}`);
+  }
+
   /** 重试失败的发布任务（支持断点续传） */
   function retryPublishTask(taskId) {
     return request(`/api/publish/${taskId}/retry`, { method: 'POST' });
@@ -761,6 +771,8 @@ const Api = (() => {
     submitPublish,
     getPublishStatus,
     retryPublishTask,
+    getPublishWarehouses,
+    getPublishLimits,
     getPublishRecords,
     getPublishRecordStats,
     createPublishRecord,

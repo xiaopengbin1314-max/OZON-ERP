@@ -4662,7 +4662,7 @@ function addNote(id) {
   });
 }
 
-/** 显示店铺选择弹窗，返回选中的 storeId（取消时返回 null） */
+/** 显示店铺选择弹窗，返回选中的 {storeId, warehouseId, stock}（取消时返回 null） */
 function showStoreSelectModal() {
   return new Promise(async (resolve) => {
     // 加载店铺列表（优先使用缓存）
@@ -4715,24 +4715,43 @@ function showStoreSelectModal() {
       title: '选择发布店铺',
       size: 'sm',
       body: `
-        <p style="font-size:13px;color:var(--text-secondary);margin-bottom:14px;">请选择要发布到的 Ozon 店铺：</p>
+        <p style="font-size:13px;color:var(--text-secondary);margin-bottom:14px;">请选择要发布到的 Ozon 店铺，并设置仓库与库存：</p>
         <div style="display:flex;flex-direction:column;gap:8px;">${storeListHtml}</div>
+        <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border-color);">
+          <div style="display:flex;gap:12px;align-items:flex-end;">
+            <label style="flex:1.4;min-width:0;font-size:12px;color:var(--text-secondary);display:flex;flex-direction:column;gap:6px;">
+              仓库
+              <select id="publishWarehouseSelect" style="width:100%;padding:8px 10px;border:1px solid var(--border-color);border-radius:6px;font-size:13px;background:white;">
+                <option value="">加载中…</option>
+              </select>
+            </label>
+            <label style="flex:1;min-width:0;font-size:12px;color:var(--text-secondary);display:flex;flex-direction:column;gap:6px;">
+              库存数量
+              <input id="publishStockInput" type="number" min="0" step="1" value="0" style="width:100%;padding:8px 10px;border:1px solid var(--border-color);border-radius:6px;font-size:13px;">
+            </label>
+          </div>
+          <p id="publishLimitHint" style="font-size:12px;color:var(--text-tertiary);margin-top:8px;"></p>
+          <p style="font-size:12px;color:var(--text-tertiary);margin-top:4px;">库存 0 表示暂不设库存；设置后 Ozon 审核通过会自动上架。</p>
+        </div>
       `,
       footer: [
         { text: '取消', class: 'btn-ghost', onClick: () => { Modal.close(); resolve(null); } },
         { text: '确定发布', class: 'btn-primary', onClick: () => {
           const selected = document.querySelector('input[name="publishStoreTarget"]:checked');
+          const storeId = selected ? selected.value : defaultStoreId;
+          const whSel = document.getElementById('publishWarehouseSelect');
+          const stockInput = document.getElementById('publishStockInput');
+          const warehouseId = whSel && whSel.value ? parseInt(whSel.value, 10) : null;
+          const stock = stockInput && stockInput.value !== '' ? parseInt(stockInput.value, 10) : null;
           Modal.close();
-          resolve(selected ? selected.value : defaultStoreId);
+          resolve({ storeId, warehouseId, stock });
         } },
       ],
       onOpen: () => {
-        // 获取顶层弹窗（刚创建的店铺选择弹窗）
         const overlays = document.querySelectorAll('.modal-overlay');
         const topOverlay = overlays[overlays.length - 1];
         if (!topOverlay) return;
 
-        // 选中项高亮
         const updateHighlight = () => {
           topOverlay.querySelectorAll('.store-publish-option').forEach(label => {
             const radio = label.querySelector('input[type="radio"]');
@@ -4749,6 +4768,40 @@ function showStoreSelectModal() {
           radio.addEventListener('change', updateHighlight);
         });
         updateHighlight();
+
+        // 选中店铺后拉仓库与额度
+        const loadWarehouses = async (storeId) => {
+          // 弹窗动画/插入可能还没完成，重试取元素（最多 ~1.5s）
+          let whSel = null;
+          for (let attempt = 0; attempt < 15; attempt++) {
+            whSel = document.getElementById('publishWarehouseSelect');
+            if (whSel) break;
+            await new Promise(r => setTimeout(r, 100));
+          }
+          const hint = document.getElementById('publishLimitHint');
+          if (!whSel) return;
+          whSel.innerHTML = '<option value="">加载中…</option>';
+          if (hint) hint.textContent = '';
+          try {
+            const res = await Api.getPublishWarehouses(storeId);
+            const list = (res && res.data && res.data.warehouses) || (res && res.warehouses) || [];
+            whSel.innerHTML = list.length
+              ? list.map(w => `<option value="${escapeAttr(w.warehouseId)}">${escapeHtml(w.name || w.warehouseId)}</option>`).join('')
+              : '<option value="">该店铺没有可用仓库</option>';
+          } catch (e) {
+            whSel.innerHTML = '<option value="">仓库加载失败</option>';
+          }
+          try {
+            const lim = await Api.getPublishLimits(storeId);
+            const d = (lim && lim.data) || lim || {};
+            if (hint) hint.textContent = `上品额度：今日剩余 ${d.dailyRemain ?? '-'} / 总计剩余 ${d.totalRemain ?? '-'}`;
+          } catch (e) { /* 额度非关键 */ }
+        };
+        const initial = document.querySelector('input[name="publishStoreTarget"]:checked');
+        loadWarehouses(initial ? initial.value : defaultStoreId);
+        topOverlay.querySelectorAll('input[name="publishStoreTarget"]').forEach(radio => {
+          radio.addEventListener('change', () => { if (radio.checked) loadWarehouses(radio.value); });
+        });
       },
     });
   });
@@ -4756,9 +4809,10 @@ function showStoreSelectModal() {
 
 /** 保存并发布（先保存，再发布，带状态轮询） */
 async function saveAndPublish(product, id) {
-  // 0. 先选择目标店铺
-  const storeId = await showStoreSelectModal();
-  if (!storeId) return; // 用户取消
+  // 0. 先选择目标店铺 + 仓库 + 库存
+  const sel = await showStoreSelectModal();
+  if (!sel) return; // 用户取消
+  const storeId = sel.storeId;
 
   // 禁用按钮防止重复点击
   const btns = document.querySelectorAll('.modal-footer .btn');
@@ -4779,6 +4833,8 @@ async function saveAndPublish(product, id) {
     // 图片转存和 Ozon 载荷构建由后端 PublishService.create_task 统一处理，避免重复工作
     const publishOk = await publishProduct(id, true, storeId, {
       publishMode: resolvePublishMode(product),
+      warehouseId: sel.warehouseId,
+      stock: sel.stock,
     });
 
     // 4. 仅在提交成功时关闭弹窗；立即失败时保留弹窗以便用户查看错误并修正
@@ -4926,12 +4982,19 @@ async function publishProduct(id, fromSaveAndPublish = false, storeId = null, op
 
   Toast.show('正在提交发布到 Ozon...', 'info');
   try {
+    let warehouseId = options.warehouseId ?? null;
+    let stock = options.stock ?? null;
     if (!storeId) {
-      storeId = await showStoreSelectModal();
-      if (!storeId) return false;
+      const sel = await showStoreSelectModal();
+      if (!sel) return false;
+      storeId = sel.storeId;
+      warehouseId = sel.warehouseId;
+      stock = sel.stock;
     }
     const payload = { productIds: [id], platform: 'ozon' };
     payload.storeId = storeId;
+    if (warehouseId) payload.warehouseId = warehouseId;
+    if (stock !== null && stock !== undefined && stock !== '') payload.stock = stock;
     const publishMode = options.publishMode || resolvePublishMode(product);
     if (publishMode) payload.publishMode = publishMode;
     const res = await Api.submitPublish(payload);
@@ -5112,8 +5175,9 @@ async function batchPublish() {
   // 确认发布
   const confirmed = await Modal.confirm(`确定要发布选中的 ${checked.length} 个商品到 Ozon 吗？`);
   if (!confirmed) return;
-  const storeId = await showStoreSelectModal();
-  if (!storeId) return;
+  const sel = await showStoreSelectModal();
+  if (!sel) return;
+  const storeId = sel.storeId;
 
   Toast.show(`正在提交 ${checked.length} 个商品的发布任务...`, 'info');
 
@@ -5121,6 +5185,8 @@ async function batchPublish() {
   try {
     const payload = { productIds: checked, platform: 'ozon' };
     payload.storeId = storeId;
+    if (sel.warehouseId) payload.warehouseId = sel.warehouseId;
+    if (sel.stock !== null && sel.stock !== undefined && sel.stock !== '') payload.stock = sel.stock;
     if (checked.some(pid => resolvePublishMode(allProducts.find(p => p.id === pid)) === 'split')) {
       payload.publishMode = 'split';
     }

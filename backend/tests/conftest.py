@@ -1,0 +1,118 @@
+"""测试公共配置：把 backend/ 加入 sys.path，提供隔离的 API 测试客户端。"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+import pytest  # noqa: E402
+from fastapi import FastAPI  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+from sqlalchemy import create_engine  # noqa: E402
+from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
+from sqlalchemy.pool import StaticPool  # noqa: E402
+
+# 先导入 models 让实体注册进 Base.metadata，create_all 才有表可建
+import erp.modules.category.models  # noqa: F401,E402
+import erp.modules.media.models  # noqa: F401,E402
+import erp.modules.pricing.models  # noqa: F401,E402
+import erp.modules.store.models  # noqa: F401,E402
+import erp.modules.online_products.models  # noqa: F401,E402
+import erp.modules.catalog.models  # noqa: F401,E402
+import erp.modules.publish.models  # noqa: F401,E402
+import erp.modules.system.models  # noqa: F401,E402
+from erp.core.database import Base, get_session  # noqa: E402
+from erp.modules.category.router import router as category_router  # noqa: E402
+from erp.modules.media import service as media_service  # noqa: E402
+from erp.modules.media.router import router as media_router  # noqa: E402
+from erp.modules.pricing.router import router as pricing_router  # noqa: E402
+from erp.modules.store.router import router as store_router  # noqa: E402
+from erp.modules.online_products.router import router as online_products_router  # noqa: E402
+from erp.modules.catalog.router import router as catalog_router  # noqa: E402
+from erp.modules.publish.router import router as publish_router  # noqa: E402
+from erp.modules.auth.router import router as auth_router  # noqa: E402
+from erp.modules.ai.router import router as ai_router  # noqa: E402
+from erp.modules.dashboard.router import router as dashboard_router  # noqa: E402
+from erp.modules.system.router import router as system_router  # noqa: E402
+
+# 导入 store 的 manifest 以触发 bootstrap：它把「DB 店铺凭据 → ozon_client」和
+# 「店铺币种 → pricing」两个接缝注册上。直接 import router 会绕过 manifest，
+# 导致 test_store_api 单独跑时 _credentials_provider 为 None（整套跑时靠别的
+# 测试文件碰巧先 import 了 manifest 才通过）——这是隐式的执行顺序依赖。
+from erp.modules.store import manifest as _store_manifest  # noqa: F401,E402
+from erp.modules.pricing import manifest as _pricing_manifest  # noqa: F401,E402
+
+
+@pytest.fixture()
+def api_env(tmp_path, monkeypatch):
+    """内存 SQLite + 依赖覆盖的测试环境（仅单元测试，运行库仍是 PG）。
+
+    返回 {"client": TestClient, "factory": sessionmaker}；
+    需要直接造数据的测试用 db_session 夹具（与 client 共库）。
+    """
+    # 内存库必须用 StaticPool 共享单连接，否则每个连接各是一个空库
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+
+    # 图片落盘目录指向临时目录，避免污染 data/gallery
+    monkeypatch.setattr(media_service, "GALLERY_DIR", tmp_path)
+
+    def override_get_session():
+        session = factory()
+        try:
+            yield session
+            session.commit()
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    app = FastAPI()
+    # media / pricing 从 manifest 取：那里把旧路径兼容别名与主路由合并，
+    # 直接 import router 会漏掉 /api/image_proxy、/api/config/pricing 等
+    # 存量前端依赖的路径。
+    from erp.modules.media.manifest import module as media_module  # noqa: E402
+    from erp.modules.pricing.manifest import module as pricing_module  # noqa: E402
+
+    app.include_router(media_module.router)
+    app.include_router(pricing_module.router)
+    app.include_router(category_router)
+    app.include_router(store_router)
+    app.include_router(online_products_router)
+    app.include_router(catalog_router)
+    app.include_router(publish_router)
+    app.include_router(auth_router)
+    app.include_router(ai_router)
+    app.include_router(dashboard_router)
+    app.include_router(system_router)
+    app.dependency_overrides[get_session] = override_get_session
+    with TestClient(app) as client:
+        yield {"client": client, "factory": factory}
+
+
+@pytest.fixture()
+def api_client(api_env):
+    return api_env["client"]
+
+
+@pytest.fixture()
+def db_session(api_env) -> Session:
+    """与 api_client 共享同一内存库的会话，用于测试造数。"""
+    session = api_env["factory"]()
+    try:
+        yield session
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()

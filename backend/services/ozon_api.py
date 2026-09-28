@@ -645,26 +645,91 @@ def update_prices(prices_items, client_id=None, api_key=None):
 
 
 def update_stocks(stocks_items, client_id=None, api_key=None):
-    """独立更新已发布商品的库存（不重新发布商品）
+    """更新商品库存（独立于发布，用于已发布商品调整库存）。
 
-    通过 /v3/products/update-stocks 接口更新库存。
-    适用于"已发布商品管理"场景：商品已在 Ozon 上架，仅需调整库存。
+    ⚠️ 2026-09-21 实测修正：`/v3/products/update-stocks` 已下线（404 page not found）。
+    正确端点是 **`/v2/products/stocks`**（实测 200/400 校验），且请求体为
+    ``{"stocks": [{"offer_id": "...", "stock": 100, "warehouse_id": 1020005030426650}]}``
+    —— ``stock`` 是**整数**（不是 ``{present, reserved}`` 对象），**必须带 warehouse_id**。
+
+    为兼容历史调用方，本函数接受两种入参并归一：
+      - 新式：``{"offer_id": ..., "stock": 100, "warehouse_id": ...}``
+      - 旧式：``{"offer_id": ..., "stock": {"present": 100, "reserved": 0}}``
+        旧式缺少 warehouse_id 时，自动取该店铺的第一个仓库（否则 Ozon 报
+        ``WarehouseId: value must be greater than 0``）。
 
     Args:
-        stocks_items: 库存更新列表，每个元素格式：
-            {
-                "offer_id": "SKU编码",
-                "stock": { "present": 100, "reserved": 0 }
-            }
-        client_id: 可选，店铺 Client-Id
-        api_key: 可选，店铺 API-Key
+        stocks_items: 库存更新列表
+        client_id / api_key: 店铺凭据
 
     Returns:
-        dict: { "result": [...] }
+        dict: {"result": [{"warehouse_id", "product_id", "offer_id", "updated", "errors"}]}
     """
-    return _call_ozon_api('/v3/products/update-stocks', {
-        'items': stocks_items,
+    normalized = []
+    need_warehouse = any(not _stock_item_warehouse(it) for it in stocks_items or [])
+    default_warehouse = ""
+    if need_warehouse:
+        default_warehouse = _first_warehouse_id(client_id, api_key)
+    for it in stocks_items or []:
+        if not isinstance(it, dict):
+            continue
+        stock_val = it.get("stock")
+        if isinstance(stock_val, dict):
+            stock_val = stock_val.get("present", 0)
+        try:
+            stock_int = int(stock_val or 0)
+        except (TypeError, ValueError):
+            stock_int = 0
+        warehouse_id = _stock_item_warehouse(it) or default_warehouse
+        item = {"offer_id": str(it.get("offer_id") or ""), "stock": stock_int}
+        if it.get("product_id"):
+            item["product_id"] = it["product_id"]
+        if warehouse_id:
+            item["warehouse_id"] = warehouse_id
+        normalized.append(item)
+    return _call_ozon_api('/v2/products/stocks', {
+        'stocks': normalized,
     }, client_id, api_key)
+
+
+def _stock_item_warehouse(item):
+    if not isinstance(item, dict):
+        return ""
+    for key in ("warehouse_id", "warehouseId"):
+        value = item.get(key)
+        if value not in (None, "", 0, "0"):
+            return value
+    stock = item.get("stock")
+    if isinstance(stock, dict):
+        return stock.get("warehouse_id") or stock.get("warehouseId") or ""
+    return ""
+
+
+def _first_warehouse_id(client_id=None, api_key=None):
+    """取店铺第一个可用仓库 id（/v2/warehouse/list）。取不到返回空串。"""
+    try:
+        data = _call_ozon_api('/v2/warehouse/list', {'limit': 100}, client_id, api_key)
+    except Exception:
+        return ""
+    warehouses = data.get('warehouses') if isinstance(data, dict) else None
+    if isinstance(warehouses, list):
+        for wh in warehouses:
+            if isinstance(wh, dict) and wh.get('warehouse_id'):
+                return wh['warehouse_id']
+    return ""
+
+
+def list_warehouses(limit=100, cursor="", client_id=None, api_key=None):
+    """店铺仓库列表（/v2/warehouse/list，游标分页）。"""
+    body = {'limit': min(max(int(limit or 100), 1), 100)}
+    if cursor:
+        body['cursor'] = cursor
+    return _call_ozon_api('/v2/warehouse/list', body, client_id, api_key)
+
+
+def get_product_limit(client_id=None, api_key=None):
+    """上品额度（/v4/product/info/limit）：daily_create / total / operation_limits。"""
+    return _call_ozon_api('/v4/product/info/limit', {}, client_id, api_key)
 
 
 # ========== 在线商品同步（拉取店铺商品列表 + 详情）==========

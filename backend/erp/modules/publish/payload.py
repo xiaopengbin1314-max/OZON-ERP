@@ -693,6 +693,10 @@ def validate_ozon_product_items(product, items, schema=None):
                 errors.append(f'{prefix} 缺少 {field}')
         if not item.get('images'):
             errors.append(f'{prefix} 缺少商品图片')
+        elif len(item.get('images') or []) > 30:
+            errors.append(f'{prefix} 图片数量超过 30 张上限（当前 {len(item.get("images"))} 张）')
+        if re.search(r'(?i)\bozon\b', str(item.get('name') or '')):
+            errors.append(f'{prefix} 标题不能包含 "OZON" 品牌词（合规校验限制）')
         for field in ('weight', 'width', 'height', 'depth'):
             try:
                 if float(item.get(field) or 0) <= 0:
@@ -1730,6 +1734,10 @@ def build_ozon_product_item(product, store_id=None, schema=None, currency_code=N
     _normalize_product_category_ids(product)
     ensure_platform_sku_codes(product)
     images = product.get('images') or []
+    if isinstance(images, list):
+        images = [img for img in images if img][:30]
+    else:
+        images = []
     primary_image = images[0] if images else ''
     depth, width, height = _resolve_item_dimensions(product)
 
@@ -1739,18 +1747,50 @@ def build_ozon_product_item(product, store_id=None, schema=None, currency_code=N
         first_sku_code = skus[0].get('skuCode') or skus[0].get('offerId') or ''
 
     product_attrs = product.get('attributes', [])
-    if isinstance(product_attrs, list):
-        product_attrs = _inject_merge_code_to_model_attr(product_attrs, product.get('mergeCode', ''))
-        product_attrs = _inject_product_video_attributes(product_attrs, product)
-        # 型号名等西里尔文专用属性不能带中文，否则 Ozon 判
-        # BR_chinese_hieroglyphs_in_attribute 直接打回（实测于真实店铺）。
-        product_attrs = _latinize_cyrillic_only_attrs(product_attrs)
+    product_attrs = list(product_attrs) if isinstance(product_attrs, list) else []
+    product_attrs = _inject_merge_code_to_model_attr(product_attrs, product.get('mergeCode', ''))
+    product_attrs = _inject_product_video_attributes(product_attrs, product)
+    # 型号名等西里尔文专用属性不能带中文，否则 Ozon 判
+    # BR_chinese_hieroglyphs_in_attribute 直接打回（实测于真实店铺）。
+    product_attrs = _latinize_cyrillic_only_attrs(product_attrs)
+
+    # 必填与高频合规属性强化（对齐真实上架成功结构）
+    existing_attr_ids = {a.get('id') for a in product_attrs if isinstance(a, dict) and a.get('id')}
+
+    # 1. 属性 4191: 描述全文
+    desc_text = str(product.get('description') or product.get('ai_description') or '').strip()
+    if desc_text and 4191 not in existing_attr_ids:
+        product_attrs.append({'id': 4191, 'name': 'Описание', 'value': desc_text})
+
+    # 2. 属性 23171: 标签 / hashtags
+    tags_val = product.get('hashtags') or product.get('tags') or product.get('tagList')
+    if tags_val and 23171 not in existing_attr_ids:
+        if isinstance(tags_val, (list, tuple)):
+            tag_text = ' '.join(str(t).strip() for t in tags_val if str(t).strip())
+        else:
+            tag_text = str(tags_val).strip()
+        if tag_text:
+            product_attrs.append({'id': 23171, 'name': 'Хештеги', 'value': tag_text})
+
+    # 3. 属性 9048: 型号名（纯西里尔/拉丁字符）
+    if 9048 not in existing_attr_ids:
+        import hashlib
+        sku_seed = str(first_sku_code or product.get('id') or 'model')
+        h = hashlib.md5(sku_seed.encode('utf-8')).hexdigest()[:8].upper()
+        product_attrs.append({'id': 9048, 'name': 'Название модели', 'value': f'MOD-{h}'})
+
+    # 4. 属性 4389: 原产国（中国 = 90296 Китай）
+    if 4389 not in existing_attr_ids:
+        product_attrs.append({'id': 4389, 'name': 'Страна-изготовитель', 'dictionary_value_id': 90296})
 
     if currency_code is None:
         currency_code = _get_store_currency(schema.session, store_id) or _default_currency()
 
+    raw_title = str(product.get('title', '') or '')
+    cleaned_title = re.sub(r'(?i)\bozon\b', '', raw_title).strip() or raw_title
+
     item = {
-        'name': product.get('title', ''),
+        'name': cleaned_title,
         'offer_id': first_sku_code or str(product.get('id', '')),
         'description_category_id': product.get('descriptionCategoryId'),
         'type_id': product.get('typeId'),

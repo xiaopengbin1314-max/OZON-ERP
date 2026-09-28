@@ -121,9 +121,19 @@ class ConnectorUpdate(StrictModel):
     enabled: bool | None = None
 
 
+class StorePublishTarget(StrictModel):
+    storeId: int | str
+    warehouseId: int | None = None
+    stock: int | None = Field(default=None, ge=0)
+    count: int | None = Field(default=None, ge=0)
+    assetIds: list[str] = Field(default_factory=list)
+
+
 class PublishAssetsRequest(StrictModel):
-    ids: list[str] = Field(min_length=1, max_length=500)
+    ids: list[str] = Field(default_factory=list, max_length=2000)
     storeId: int | str | None = None
     warehouseId: int | None = None
     stock: int | None = Field(default=None, ge=0)
     publisher: str = Field(default="", max_length=64)
+    mode: Literal["single", "quota_fill", "average", "full_copy", "manual"] = "single"
+    targets: list[StorePublishTarget] = Field(default_factory=list)

@@ -605,10 +605,10 @@ def _asset_to_catalog_payload(session, asset, source=None):
         "price": price_rub or 0,
         "oldPrice": num(asset.current_price_rub) or 0,
         "sourcePrice": num(asset.purchase_price_cny) or 0,
-        "weight": num(dims.get("weight_g")) or num(pack.get("weight_g")) or "",
-        "length": num(dims.get("length_mm")) or num(pack.get("length_mm")) or "",
-        "width": num(dims.get("width_mm")) or num(pack.get("width_mm")) or "",
-        "height": num(dims.get("height_mm")) or num(pack.get("height_mm")) or "",
+        "weight": num(dims.get("weight_g")) or num(pack.get("weight_g")) or None,
+        "length": num(dims.get("length_mm")) or num(pack.get("length_mm")) or None,
+        "width": num(dims.get("width_mm")) or num(pack.get("width_mm")) or None,
+        "height": num(dims.get("height_mm")) or num(pack.get("height_mm")) or None,
         "sourceId": str(offer_id or ""),
         "sourceLink": source_link,
         "sourceName": "1688货源" if offer_id else "",
@@ -647,24 +647,113 @@ def assets_to_catalog(session, ids):
     return {"converted": len(products), "skipped": skipped, "products": products}
 
 
-def assets_publish(session, ids, *, store_id=None, warehouse_id=None, stock=None, publisher=""):
-    """资产 → 采集箱 → 建发布任务。返回 {converted, skipped, taskIds, errors}。"""
+def assets_publish(session, ids, *, store_id=None, warehouse_id=None, stock=None, publisher="",
+                   mode="single", targets=None):
+    """资产 → 采集箱 → 建发布任务（支持单店模式与多店铺智能分配：配额上满/平均分配/全量铺货/手动微调）。"""
     from ..publish import service as publish_service
 
-    converted = assets_to_catalog(session, ids)
-    if not converted["products"]:
-        return {"converted": 0, "skipped": converted["skipped"], "taskIds": [], "errors": []}
-    tasks, errors = [], []
-    for item in converted["products"]:
-        try:
-            task, _record = publish_service.create_task(
-                session, item["productId"], store_id, "split", 0, publisher,
-                warehouse_id=warehouse_id, stock=stock)
-            tasks.append(task.id)
-        except (ValueError, TypeError) as exc:
-            errors.append({"productId": item["productId"], "error": str(exc)})
-    return {"converted": converted["converted"], "skipped": converted["skipped"],
-            "taskIds": tasks, "errors": errors, "products": converted["products"]}
+    # 规范化 targets 列表
+    normalized_targets: list[dict[str, Any]] = []
+    if targets:
+        for t in targets:
+            if hasattr(t, "model_dump"):
+                normalized_targets.append(t.model_dump())
+            elif isinstance(t, dict):
+                normalized_targets.append(dict(t))
+    elif store_id is not None:
+        normalized_targets = [{
+            "storeId": store_id,
+            "warehouseId": warehouse_id,
+            "stock": stock,
+            "count": len(ids or []),
+            "assetIds": list(ids or []),
+        }]
+
+    if not normalized_targets:
+        return {"converted": 0, "skipped": 0, "taskIds": [], "storeSummary": [], "errors": [{"error": "未指定发布店铺"}]}
+
+    raw_ids = list(ids or [])
+
+    # 分配策略
+    if mode == "full_copy":
+        # 全量铺货模式：选中的所有店铺各自全量上架所有商品
+        for t in normalized_targets:
+            t["assetIds"] = list(raw_ids)
+    else:
+        # quota_fill / average / manual / single:
+        # 如果 targets 已经指定了 assetIds，直接使用；否则根据 count 进行不重复切片分配
+        has_explicit = any(t.get("assetIds") for t in normalized_targets)
+        if not has_explicit:
+            offset = 0
+            for t in normalized_targets:
+                c = int(t.get("count") or 0)
+                if c <= 0:
+                    t["assetIds"] = []
+                else:
+                    t["assetIds"] = raw_ids[offset : offset + c]
+                    offset += c
+
+    all_task_ids = []
+    all_errors = []
+    store_summary = []
+    total_converted = 0
+    total_skipped = 0
+
+    for t in normalized_targets:
+        t_store_id = t.get("storeId")
+        t_wh_id = t.get("warehouseId")
+        t_stock = t.get("stock")
+        t_asset_ids = t.get("assetIds") or []
+
+        if not t_asset_ids:
+            store_summary.append({
+                "storeId": t_store_id,
+                "warehouseId": t_wh_id,
+                "count": 0,
+                "taskIds": [],
+            })
+            continue
+
+        converted = assets_to_catalog(session, t_asset_ids)
+        total_converted += converted.get("converted", 0)
+        total_skipped += len(converted.get("skipped") or []) if isinstance(converted.get("skipped"), list) else int(converted.get("skipped") or 0)
+
+        t_tasks = []
+        for item in converted.get("products", []):
+            try:
+                task, _record = publish_service.create_task(
+                    session,
+                    item["productId"],
+                    t_store_id,
+                    "split",
+                    0,
+                    publisher,
+                    warehouse_id=t_wh_id,
+                    stock=t_stock,
+                )
+                t_tasks.append(task.id)
+                all_task_ids.append(task.id)
+            except (ValueError, TypeError) as exc:
+                all_errors.append({
+                    "storeId": t_store_id,
+                    "productId": item.get("productId"),
+                    "error": str(exc),
+                })
+
+        store_summary.append({
+            "storeId": t_store_id,
+            "warehouseId": t_wh_id,
+            "count": len(t_tasks),
+            "taskIds": t_tasks,
+        })
+
+    return {
+        "converted": total_converted,
+        "skipped": total_skipped,
+        "taskIds": all_task_ids,
+        "storeSummary": store_summary,
+        "errors": all_errors,
+    }
 
 
 def delete_assets(session, ids, *, also_observations=True):

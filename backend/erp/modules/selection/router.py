@@ -168,12 +168,19 @@ def assets_to_catalog(body: IdsRequest, session: Session = Depends(get_session))
     return service.assets_to_catalog(session, body.ids)
 
 
-@router.post("/assets/publish", summary="从资产库直接批量上架（自动转采集箱并发布）")
+@router.post("/assets/publish", summary="从资产库直接批量上架（自动转采集箱并发布，支持多店铺分配）")
 def assets_publish(body: PublishAssetsRequest, session: Session = Depends(get_session)):
-    """资产库 → 直接上架：转采集箱 → 建发布任务（可带仓库/库存/模板）。"""
-    return service.assets_publish(session, body.ids, store_id=body.storeId,
-                                  warehouse_id=body.warehouseId, stock=body.stock,
-                                  publisher=body.publisher or '')
+    """资产库 → 直接上架：支持单店与智能多店铺分配（配额上满/平均分配/全量铺货/手动微调）。"""
+    return service.assets_publish(
+        session,
+        body.ids,
+        store_id=body.storeId,
+        warehouse_id=body.warehouseId,
+        stock=body.stock,
+        publisher=body.publisher or "",
+        mode=body.mode,
+        targets=body.targets,
+    )
 
 
 @router.get("/inquiry-config", summary="读取询盘配置")

@@ -332,6 +332,41 @@ def get_limits(session, store_id):
             'totalLimit': total.get('limit'), 'totalUsage': total.get('usage')}
 
 
+def list_stores_publish_options(session):
+    """汇总所有有效店铺的上架配置选项（仓库列表与今日剩余上品额度）。"""
+    stores = store_service.find_all(session)
+    result = []
+    for s in stores:
+        if s.auth_status not in ("active", "已授权"):
+            continue
+        store_id = s.id
+        warehouses = []
+        wh_err = None
+        try:
+            warehouses = list_warehouses(session, store_id)
+        except Exception as e:
+            wh_err = str(e)
+
+        limits = None
+        lim_err = None
+        try:
+            limits = get_limits(session, store_id)
+        except Exception as e:
+            lim_err = str(e)
+
+        result.append({
+            "id": s.id,
+            "name": s.alias or s.store_id or f"店铺 {s.id}",
+            "storeId": str(s.store_id or ""),
+            "currency": s.currency or "RUB",
+            "warehouses": warehouses,
+            "warehouseError": wh_err,
+            "limits": limits,
+            "limitError": lim_err,
+        })
+    return {"stores": result}
+
+
 def _apply_stock_if_configured(session, task, items, cid, key):
     """发布成功且任务填了库存/仓库时，自动调 /v2/products/stocks 设库存。
 

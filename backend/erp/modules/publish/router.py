@@ -79,6 +79,11 @@ def publish_limits(storeId: int | str = Query(...), session: Session = Depends(g
     except (ValueError, TypeError) as exc:
         _error(exc, 400)
 
+
+@router.get('/api/publish/stores-publish-options', summary='全量拉取可上架店铺元数据（含仓库与上品额度）')
+def stores_publish_options(session: Session = Depends(get_session)):
+    return service.list_stores_publish_options(session)
+
 @router.get('/api/publish/{task_id}/status', summary='刷新发布任务状态')
 def publish_status(task_id: str, session: Session = Depends(get_session)):
     task = service.get_task(session, task_id)

@@ -163,9 +163,9 @@ def delete_assets(body: IdsRequest, session: Session = Depends(get_session)):
 
 
 @router.post("/assets/to-catalog", summary="把资产转入采集箱（生成商品草稿，返回商品ID）")
-def assets_to_catalog(body: IdsRequest, session: Session = Depends(get_session)):
-    """资产库 → 采集箱：把选中资产转成商品草稿，之后可编辑/补全/上架。"""
-    return service.assets_to_catalog(session, body.ids)
+def assets_to_catalog(body: ToCatalogRequest, session: Session = Depends(get_session)):
+    """资产库 → 采集箱：把选中资产转成商品草稿，自动调用买家前台补全引擎拉取大图池、描述和标签。"""
+    return service.assets_to_catalog(session, body.ids, enrich=body.enrich)
 
 
 @router.post("/assets/publish", summary="从资产库直接批量上架（自动转采集箱并发布，支持多店铺分配）")

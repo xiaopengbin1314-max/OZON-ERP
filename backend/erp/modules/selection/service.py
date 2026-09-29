@@ -574,10 +574,10 @@ def workbench_page(session, *, page=1, page_size=20, task_id="", verify_status="
     return {"rows": items, "total": total, "page": page, "pageSize": page_size}
 
 
-def _asset_to_catalog_payload(session, asset, source=None):
+def _asset_to_catalog_payload(session, asset, source=None, enriched=None):
     """把资产映射成采集箱商品字段（供 /products/collect 契约）。
 
-    数据来自：资产本体 + 选定货源 + 竞品/货源尺寸。
+    数据来自：资产本体 + 选定货源 + 竞品/货源尺寸 + 买家前台补全多模态（多图/长描述/标签）。
     不覆盖类目/属性（由采集箱侧 match_category 补），保证与手动采集一致。
     """
     dims = asset.competitor_dimensions if isinstance(asset.competitor_dimensions, dict) else {}
@@ -592,12 +592,26 @@ def _asset_to_catalog_payload(session, asset, source=None):
 
     offer_id = getattr(source, 'offer_id', '') if source is not None else ''
     source_link = f"https://detail.1688.com/offer/{offer_id}.html" if offer_id else ''
-    images = [url for url in [asset.image_url] if url]
+
+    # 图片池：优先使用买家前台抓取的高清多图（限制前30张）
+    images = []
+    if enriched and isinstance(enriched.get("images"), list) and enriched["images"]:
+        images = [url for url in enriched["images"] if url][:30]
+    if not images and asset.image_url:
+        images = [asset.image_url]
+
+    # 描述、标签与视频
+    description = ""
+    hashtags = []
+    videos = []
+    if enriched:
+        description = str(enriched.get("description") or "").strip()
+        hashtags = list(enriched.get("tags") or [])
+        videos = list(enriched.get("videos") or [])
 
     # 价格换算：智选资产的售价以卢布（RUB）记录，采集箱以人民币（CNY）为业务基准
     rate = num(asset.cny_to_rub) or 12.5
     price_rub = num(asset.suggested_price_rub) or num(asset.current_price_rub) or 0
-    # 换算为人民币售价
     price_cny = round(price_rub / rate, 2) if (price_rub and rate > 0) else 0
 
     # 划线原价：必须严格大于售价，自动加上 30% 溢价（保障 Ozon 审核通过并显示折扣标签）
@@ -606,13 +620,20 @@ def _asset_to_catalog_payload(session, asset, source=None):
     else:
         old_price_cny = 0
 
+    title = str((enriched and enriched.get("title")) or asset.title or "")
+
     return {
         "platform": "ozon",
-        "title": str(asset.title or ""),
+        "title": title,
         "originalUrl": str(asset.product_url or ""),
         "sku": str(asset.competitor_sku or ""),
         "offerId": str(offer_id or asset.competitor_sku or ""),
         "images": images,
+        "detailImages": images[1:] if len(images) > 1 else [],
+        "description": description,
+        "hashtags": hashtags,
+        "tags": hashtags,
+        "videos": videos,
         "category": str(asset.category or ""),
         "currency": "CNY",
         "currencyCode": "CNY",
@@ -631,13 +652,25 @@ def _asset_to_catalog_payload(session, asset, source=None):
     }
 
 
-def assets_to_catalog(session, ids):
-    """资产 → 采集箱（生成/合并商品草稿）。返回 {converted, skipped, products}。"""
+def assets_to_catalog(session, ids, *, enrich: bool = True):
+    """资产 → 采集箱（生成/合并商品草稿，可自动调用补全引擎拉取大图池、描述和标签）。"""
     from ..catalog import service as catalog_service
 
     if not ids:
         return {"converted": 0, "skipped": 0, "products": []}
     assets = session.scalars(select(SelectionAsset).where(SelectionAsset.id.in_(ids))).all()
+
+    enriched_by_sku: dict[str, dict[str, Any]] = {}
+    if enrich:
+        try:
+            from ...shared.ozon_enricher import batch_fetch_product_details
+            skus = [str(a.competitor_sku).strip() for a in assets if str(a.competitor_sku or "").strip()]
+            if skus:
+                enriched_by_sku = batch_fetch_product_details(skus)
+        except Exception as exc:
+            import logging
+            logging.getLogger("erp.selection").warning("[assets_to_catalog] 补全引擎异常（降级回退）: %s", exc)
+
     products, skipped = [], 0
     for asset in assets:
         source = None
@@ -647,7 +680,9 @@ def assets_to_catalog(session, ids):
                 SelectionSource.source_key == asset.selected_source_key))
         if source is None:
             source = session.scalar(select(SelectionSource).where(SelectionSource.asset_id == asset.id))
-        payload = _asset_to_catalog_payload(session, asset, source)
+
+        enr = enriched_by_sku.get(str(asset.competitor_sku or "").strip())
+        payload = _asset_to_catalog_payload(session, asset, source, enriched=enr)
         if not payload["title"] or not payload["sku"]:
             skipped += 1
             continue
@@ -656,8 +691,13 @@ def assets_to_catalog(session, ids):
         except Exception:  # noqa: BLE001 - 单条失败不阻断其余
             skipped += 1
             continue
-        products.append({"assetId": asset.id, "productId": product.get("id"),
-                         "title": product.get("title", "")[:60]})
+        products.append({
+            "assetId": asset.id,
+            "productId": product.get("id"),
+            "title": product.get("title", "")[:60],
+            "imagesCount": len(product.get("images", [])),
+            "hasDescription": bool(product.get("description")),
+        })
     return {"converted": len(products), "skipped": skipped, "products": products}
 
 

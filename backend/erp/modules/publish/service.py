@@ -202,9 +202,37 @@ def _submit_with_retry(adapter, items, client_id, api_key, attempts=3):
 def _prepare_product_for_publish(session, product, publish_mode, price_offset, store_id=None):
     """发布前的数据准备（对应旧 _publish_product_async 的步骤 2-3）。
 
-    顺序与原版一致：类目 id 归一化 → 价格偏移 → 图片转存 → 属性名匹配 →
+    顺序与原版一致：买家多模态详情按需自动补全 → 类目 id 归一化 → 价格偏移 → 图片转存 → 属性名匹配 →
     必填预填 →（预填后再匹配一次字典值）→ 组装 → 校验。
     """
+    # 自动信息补全：如果商品仅有单张主图或缺少描述/标签，自动拉取买家前台全量多模态数据
+    cur_images = product.get('images') or []
+    cur_desc = product.get('description') or product.get('ai_description') or ''
+    sku = str(product.get('sku') or '').strip()
+    if sku and (len(cur_images) <= 1 or not cur_desc):
+        try:
+            from ...shared.ozon_enricher import fetch_product_full_detail
+            enr = fetch_product_full_detail(sku)
+            if enr.get('images'):
+                product['images'] = [img for img in enr['images'] if img][:30]
+            if enr.get('description') and not product.get('description'):
+                product['description'] = enr['description']
+            if enr.get('tags') and not product.get('hashtags'):
+                product['hashtags'] = enr['tags']
+            if enr.get('videos') and not product.get('videos'):
+                product['videos'] = enr['videos']
+            if enr.get('title') and not product.get('title'):
+                product['title'] = enr['title']
+            # 同步写回数据库，让采集箱也留存完整的全量商品详情
+            if product.get('id'):
+                catalog_service.update_product(session, product['id'], {
+                    'images': product.get('images', []),
+                    'description': product.get('description', ''),
+                    'detailImages': product.get('images', [])[1:],
+                })
+        except Exception as enr_err:  # noqa: BLE001 - 补全异常降级不阻断
+            print(f'[发布] 买家前台补全异常（安全降级使用已有底稿）: {enr_err}')
+
     schema = payload_assembly.CategorySchema(session)
     payload_assembly._normalize_product_category_ids(product)
     payload_assembly._apply_price_offset(product, price_offset)

@@ -80,6 +80,11 @@ class IdsRequest(StrictModel):
     ids: list[str] = Field(min_length=1, max_length=500)
 
 
+class ToCatalogRequest(StrictModel):
+    ids: list[str] = Field(min_length=1, max_length=500)
+    enrich: bool = True
+
+
 class InquiryConfigBody(StrictModel):
     enabled: bool = False
     weekdays: list[int] = Field(default_factory=list, max_length=7)

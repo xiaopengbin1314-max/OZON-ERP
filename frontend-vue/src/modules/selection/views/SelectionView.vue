@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { AlertTriangle, Download, Layers, Plug, RefreshCw, Search, ShieldCheck, SlidersHorizontal, Star, Trash2, UploadCloud, X, Zap, ZoomIn } from 'lucide-vue-next'
+import { AlertTriangle, Download, FolderInput, Layers, Plug, RefreshCw, Search, ShieldCheck, SlidersHorizontal, Star, Trash2, UploadCloud, X, Zap, ZoomIn } from 'lucide-vue-next'
 import { http } from '@/shared/api/http'
 import { toast } from '@/shared/toast'
 
@@ -441,6 +441,28 @@ async function confirmPublish() {
 
 function listingHandled() { void openPublish() }
 
+// 链路 B：智选商品批量导入采集箱（自动调用补全引擎拉取多图、长描述与标签）
+const importingToCatalog = ref(false)
+async function importSelectedToCatalog() {
+  const ids = [...selected.value]
+  if (!ids.length) {
+    toast('请先勾选要导入采集箱的商品', 'error')
+    return
+  }
+  importingToCatalog.value = true
+  try {
+    const res = await http.post<{ converted: number; skipped: number; products: any[] }>('/api/selection/assets/to-catalog', { ids })
+    const d = res.data
+    const msg = `已成功导入 ${d.converted} 款商品至采集箱${d.skipped ? `，跳过 ${d.skipped} 款` : ''}（已自动补全买家前台高清图、长描述与标签）`
+    toast(msg, 'success')
+    selected.value = new Set()
+  } catch (e) {
+    toast((e as Error).message, 'error')
+  } finally {
+    importingToCatalog.value = false
+  }
+}
+
 // 询盘配置 / 安全度设置弹窗
 const configDialog = ref<'inquiry' | 'safety' | null>(null)
 const inquiryConfig = reactive({ enabled: false, weekdays: [1, 2, 3, 4, 5] as number[], startTime: '08:00', endTime: '17:00', question: '', batchSize: 5, dailyLimit: 200 })
@@ -615,6 +637,7 @@ onBeforeUnmount(() => window.removeEventListener('resize', syncHeight))
       <div class="heading-actions">
         <button class="button primary" :disabled="busy" @click="openWorkbench"><ShieldCheck :size="15" />核验货源</button>
         <button class="button" @click="listingHandled"><UploadCloud :size="15" />上架至 Ozon</button>
+        <button class="button" :disabled="importingToCatalog || !selected.size" @click="importSelectedToCatalog"><FolderInput :size="15" />{{ importingToCatalog ? '补全导入中…' : '导入采集箱' }}</button>
         <button class="button" :disabled="deleting || !selected.size" @click="removeSelected"><Trash2 :size="15" />删除</button>
         <button class="button" @click="exportCsv"><Download :size="15" />导出</button>
         <button class="button" @click="openConfig('inquiry')"><SlidersHorizontal :size="15" />询盘配置</button>
@@ -662,6 +685,7 @@ onBeforeUnmount(() => window.removeEventListener('resize', syncHeight))
     <div class="toolbar">
       <span>共 <strong>{{ total }}</strong> 项资产 <span class="muted">· 已选本页 {{ selected.size }} 项</span></span>
       <div class="batch">
+        <button class="button" :disabled="importingToCatalog || !selected.size" @click="importSelectedToCatalog"><FolderInput :size="13" />导入采集箱</button>
         <button class="button" :disabled="busy || !selected.size" @click="batchVerify('confirmed')">批量确认</button>
         <button class="button" :disabled="busy || !selected.size" @click="batchVerify('mismatch')">批量不匹配</button>
         <button class="button" :disabled="busy || !selected.size" @click="batchVerify('unconfirmed')">批量未确认</button>

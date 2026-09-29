@@ -37,8 +37,34 @@ def task_dict(row):
     else:
         message = '等待提交'
     return {'id':row.id,'productId':row.product_id,'platform':row.platform,'storeId':row.store_id,'status':row.status,'publishMode':row.publish_mode,'priceOffset':row.price_offset,'ozonTaskId':row.ozon_task_id,'ozonProductIds':ids,'progress':row.progress or {},'error':row.error,'errors':row.errors or [],'message':message,'createdAt':row.created_at,'updatedAt':row.updated_at}
-def record_dict(row):
-    return {'id':row.id,'productId':row.product_id,'title':row.title,'price':row.price,'images':row.images or [],'status':row.status,'platform':row.platform,'storeId':row.store_id,'storeName':row.store_name,'sourceUrl':row.source_url,'sourceName':row.source_name,'sourceId':row.source_id,'publisher':row.publisher,'publishTaskId':row.publish_task_id,'ozonProductId':row.ozon_product_id,'ozonTaskId':row.ozon_task_id,'error':row.error,'errors':row.errors or [],'note':row.note,'createdAt':row.created_at,'updatedAt':row.updated_at}
+def record_dict(row, task=None):
+    data = {
+        'id': row.id,
+        'productId': row.product_id,
+        'title': row.title,
+        'price': row.price,
+        'images': row.images or [],
+        'status': row.status,
+        'platform': row.platform,
+        'storeId': row.store_id,
+        'storeName': row.store_name,
+        'sourceUrl': row.source_url,
+        'sourceName': row.source_name,
+        'sourceId': row.source_id,
+        'publisher': row.publisher,
+        'publishTaskId': row.publish_task_id,
+        'ozonProductId': row.ozon_product_id,
+        'ozonTaskId': row.ozon_task_id,
+        'error': row.error,
+        'errors': row.errors or [],
+        'note': row.note,
+        'createdAt': row.created_at,
+        'updatedAt': row.updated_at,
+        'stock': getattr(task, 'stock', None) if task else None,
+        'stockStatus': getattr(task, 'stock_status', None) if task else None,
+        'warehouseId': getattr(task, 'warehouse_id', None) if task else None,
+    }
+    return data
 
 def build_items(product: dict[str,Any], price_offset: float=0, store_id=None, publish_mode=None, session=None):
     """组装 Ozon /v3/product/import items（完整字段，见 payload.build_ozon_product_item）。
@@ -300,7 +326,15 @@ def list_records(session,status='',keyword='',store_id=None,page=1,page_size=20)
         like=f'%{keyword}%';stmt=stmt.where((PublishRecord.title.ilike(like))|(PublishRecord.source_name.ilike(like))|(PublishRecord.source_id.ilike(like))|(PublishRecord.publisher.ilike(like))|(PublishRecord.ozon_product_id.ilike(like)))
     total=int(session.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
     rows=session.scalars(stmt.order_by(PublishRecord.created_at.desc()).limit(page_size).offset((page-1)*page_size)).all()
-    return [record_dict(x) for x in rows],total
+
+    # 预加载对应的 PublishTask，回填库存及库存状态（供前端「售价 / 库存」对齐显示）
+    task_ids = [r.publish_task_id for r in rows if r.publish_task_id]
+    tasks_by_id = {}
+    if task_ids:
+        tasks = session.scalars(select(PublishTask).where(PublishTask.id.in_(task_ids))).all()
+        tasks_by_id = {t.id: t for t in tasks}
+
+    return [record_dict(x, tasks_by_id.get(x.publish_task_id)) for x in rows], total
 
 def record_stats(session):
     values={x:0 for x in ['pending','processing','published','failed','cancelled','published_with_errors']}

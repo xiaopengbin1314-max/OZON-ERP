@@ -166,7 +166,8 @@ function renderCollectPage(route) {
 
 /** 当前筛选状态 */
 let currentStatusFilter = '';
-let allProducts = [];
+window.allProducts = window.allProducts || [];
+var allProducts = window.allProducts;
 
 
 /** 已同步商品ID集合：保存后标记，再次编辑时跳过后端拉取；loadProducts 刷新时清空 */
@@ -547,6 +548,19 @@ async function showAddProductDialog() {
  */
 async function editProduct(id, opts = {}) {
   let product = opts.product || allProducts.find(p => p.id === id);
+  if (!product) {
+    try {
+      const resp = await Api.getProduct(id);
+      if (resp && (resp.data || resp.id)) {
+        product = resp.data || resp;
+        const idx = allProducts.findIndex(p => p.id === id);
+        if (idx >= 0) allProducts[idx] = product;
+        else allProducts.push(product);
+      }
+    } catch (e) {
+      console.warn('[editProduct] 自动拉取失败:', e);
+    }
+  }
   if (!product) {
     Toast.show('未找到商品', 'error');
     return;

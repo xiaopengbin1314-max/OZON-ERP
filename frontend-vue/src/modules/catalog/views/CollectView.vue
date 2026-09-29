@@ -73,6 +73,9 @@ async function load() {
     const response = await http.get<{ list: Product[]; total: number }>('/api/products', { params })
     rows.value = response.data.list || []
     total.value = response.data.total
+    try {
+      (window as any).allProducts = rows.value
+    } catch {}
     const stat = await http.get<{ stats: Record<string, number>; total: number }>('/api/products/stats')
     stats.value = stat.data.stats || {}
   } catch (e) { error.value = (e as Error).message; rows.value = [] }
@@ -116,15 +119,17 @@ async function callLegacy(fn: string, ...args: unknown[]) {
     const target = (window as unknown as Record<string, unknown>)[fn]
     if (typeof target !== 'function') { toast(`老版功能 ${fn} 未就绪`, 'error'); return }
     await (target as (...a: unknown[]) => unknown)(...args)
-    await load()
+    if (fn !== 'editProduct') {
+      await load()
+    }
   } catch (e) { toast((e as Error).message, 'error') }
   finally { busy.value = false }
 }
 async function editProduct(item: Product) {
   busy.value = true
   try {
-    const res = await http.get<{ code: number; data: any }>(`/api/products/${item.id}`)
-    const fullProduct = (res.data && res.data.data) ? res.data.data : item
+    const res = await http.get<any>(`/api/products/${item.id}`)
+    const fullProduct = (res.data && res.data.id) ? res.data : item
     void callLegacy('editProduct', item.id, { product: fullProduct })
   } catch {
     void callLegacy('editProduct', item.id, { product: item })

@@ -137,6 +137,32 @@ _PAGE_PARSE_SCRIPT = r"""
   }
 
   // 5. 描述全文与富媒体长图副内容 (webDescription)
+  let extractedRichText = '';
+  function extractTextFromRich(node) {
+    if (!node) return;
+    if (typeof node === 'string') {
+      if (!node.startsWith('http') && node.length > 1) extractedRichText += node.trim() + '\n';
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) extractTextFromRich(item);
+      return;
+    }
+    if (typeof node === 'object') {
+      if (node.text) {
+        if (typeof node.text === 'string') extractedRichText += node.text.trim() + '\n';
+        else if (node.text.content) extractTextFromRich(node.text.content);
+        else if (node.text.items) extractTextFromRich(node.text.items);
+      }
+      if (node.content && typeof node.content === 'string') {
+        extractedRichText += node.content.trim() + '\n';
+      }
+      for (const k of Object.keys(node)) {
+        if (k !== 'text' && k !== 'content') extractTextFromRich(node[k]);
+      }
+    }
+  }
+
   for (const k of keys) {
     const base = k.split('-')[0].toLowerCase();
     if (base === 'webdescription' || base.includes('description') || base.includes('richtext')) {
@@ -151,7 +177,11 @@ _PAGE_PARSE_SCRIPT = r"""
           }
           if (d.richAnnotationJson) {
             out.richAnnotationJson = d.richAnnotationJson;
-            if (!out.description) out.description = JSON.stringify(d.richAnnotationJson);
+            out.richContent = JSON.stringify(d.richAnnotationJson);
+            extractTextFromRich(d.richAnnotationJson);
+            if (!out.description && extractedRichText.trim()) {
+              out.description = extractedRichText.trim();
+            }
           }
           if (!out.description && d.text) {
             out.description = d.text;
@@ -209,6 +239,42 @@ _PAGE_PARSE_SCRIPT = r"""
       const p = tp(allWs[k]);
       if (p) out.price = p.cardPrice || p.price;
     }
+  }
+
+  // 9. 智能解析富媒体长图中的高清海报并补充纯文本描述
+  if (out.richAnnotationJson) {
+    function findRichImgs(node) {
+      if (!node) return;
+      if (typeof node === 'string') {
+        if (node.startsWith('http') && (node.includes('.jpg') || node.includes('.png') || node.includes('.webp') || node.includes('/s3/'))) {
+          out.images.push(node);
+        }
+        return;
+      }
+      if (Array.isArray(node)) {
+        for (const it of node) findRichImgs(it);
+        return;
+      }
+      if (typeof node === 'object') {
+        for (const k of ['src', 'srcMobile', 'url', 'previewUrl']) {
+          if (node[k] && typeof node[k] === 'string' && node[k].startsWith('http')) {
+            out.images.push(node[k]);
+          }
+        }
+        for (const v of Object.values(node)) findRichImgs(v);
+      }
+    }
+    findRichImgs(out.richAnnotationJson);
+    out.images = [...new Set(out.images)];
+  }
+
+  if (!out.description && out.title) {
+    let fallback = out.title;
+    if (out.characteristics && out.characteristics.length) {
+      const charSummary = out.characteristics.slice(0, 6).map(c => `${c.title}: ${c.value}`).join(', ');
+      fallback += '\n\nХарактеристики товара: ' + charSummary + '.';
+    }
+    out.description = fallback;
   }
 
   return out;

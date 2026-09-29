@@ -600,12 +600,19 @@ def _asset_to_catalog_payload(session, asset, source=None, enriched=None):
     if not images and asset.image_url:
         images = [asset.image_url]
 
-    # 描述、标签与视频
+    # 描述、富媒体长图JSON、标签与视频
     description = ""
+    rich_content = ""
     hashtags = []
     videos = []
     if enriched:
         description = str(enriched.get("description") or "").strip()
+        rich_content = str(enriched.get("richContent") or "").strip()
+        if not rich_content and enriched.get("richAnnotationJson"):
+            try:
+                rich_content = json.dumps(enriched["richAnnotationJson"], ensure_ascii=False)
+            except Exception:
+                pass
         hashtags = list(enriched.get("tags") or [])
         videos = list(enriched.get("videos") or [])
 
@@ -634,6 +641,8 @@ def _asset_to_catalog_payload(session, asset, source=None, enriched=None):
         "images": images,
         "detailImages": images[1:] if len(images) > 1 else [],
         "description": description,
+        "richContent": rich_content,
+        "rich_content": rich_content,
         "hashtags": hashtags,
         "tags": hashtags,
         "videos": videos,

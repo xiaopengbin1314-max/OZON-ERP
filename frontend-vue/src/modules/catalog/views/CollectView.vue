@@ -207,17 +207,14 @@ onBeforeUnmount(() => { selected.value = new Set() })
                     <span>SKU {{ row.sku }}</span>
                     <template v-if="row.sourceId">
                       <span class="source-sep">·</span>
-                      <span class="source-tag">1688:
-                        <a v-if="row.sourceLink" :href="row.sourceLink" target="_blank" class="source-link" :title="row.sourceName || '点击查看1688货源'" @click.stop>{{ row.sourceId }} ↗</a>
-                        <span v-else>{{ row.sourceId }}</span>
+                      <span class="source-tag">
+                        货源:
+                        <a v-if="row.sourceLink" :href="row.sourceLink" target="_blank" class="source-link" :title="row.sourceName || '点击查看1688货源详情页'" @click.stop>1688 ({{ row.sourceId }}) ↗</a>
+                        <span v-else>1688 ({{ row.sourceId }})</span>
                       </span>
                     </template>
-                  </div>
-                  <div class="product-source-actions">
-                    <a v-if="row.sourceLink" :href="row.sourceLink" target="_blank" class="source-btn-link" :title="row.sourceName || '打开1688货源商品页'" @click.stop>
-                      <span>1688货源 ↗</span>
-                    </a>
-                    <button class="link-btn" @click="search1688(row)">搜1688同款</button>
+                    <span class="source-sep">·</span>
+                    <button class="link-btn" title="在1688搜索同款货源" @click="search1688(row)">搜同款</button>
                   </div>
                 </div>
               </div>

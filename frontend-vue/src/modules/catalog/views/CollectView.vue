@@ -155,12 +155,29 @@ function search1688(item: Product) {
 }
 function addNote(item: Product) { void callLegacy('addNote', item.id) }
 
-onMounted(load)
-onBeforeUnmount(() => { selected.value = new Set() })
+// 让整页固定在可视区域内：页头/工具栏/页脚常驻，只有表格内部滚动（对齐智选商品）。
+const shellHeight = ref<number | null>(null)
+function syncHeight() {
+  const page = document.querySelector('.collect-page') as HTMLElement | null
+  const scroller = page?.closest('main') as HTMLElement | null
+  if (!scroller) return
+  const style = getComputedStyle(scroller)
+  const available = scroller.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)
+  if (available > 240) shellHeight.value = available
+}
+onMounted(() => {
+  void load()
+  syncHeight()
+  window.addEventListener('resize', syncHeight)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', syncHeight)
+  selected.value = new Set()
+})
 </script>
 
 <template>
-  <section class="collect-page">
+  <section class="collect-page" :style="shellHeight ? { height: shellHeight + 'px' } : {}">
     <header class="page-heading">
       <div><h1>商品采集</h1><p>从 Ozon 等平台快速采集商品数据</p></div>
       <button class="btn primary" :disabled="busy" @click="addProduct"><Plus :size="15" />手动添加</button>
@@ -184,51 +201,61 @@ onBeforeUnmount(() => { selected.value = new Set() })
     <div class="table-scroll" :aria-busy="loading">
       <table>
         <colgroup>
-          <col style="width:38px" /><col style="width:320px" /><col style="width:100px" /><col style="width:150px" />
-          <col style="width:120px" /><col style="width:100px" /><col style="width:110px" /><col style="width:90px" />
-          <col style="width:150px" /><col style="width:120px" /><col style="width:220px" />
+          <col style="width:38px" />
+          <col style="width:320px" />
+          <col style="width:75px" />
+          <col style="width:110px" />
+          <col style="width:90px" />
+          <col style="width:85px" />
+          <col style="width:90px" />
+          <col style="width:80px" />
+          <col style="width:140px" />
+          <col style="width:80px" />
+          <col style="width:220px" />
         </colgroup>
         <thead>
           <tr>
-            <th><input type="checkbox" :checked="allSelected" aria-label="全选" @change="toggleAll" /></th>
-            <th>产品信息</th><th>分组</th><th>类目</th><th>售价</th><th>发布店铺</th>
-            <th>货源价格</th><th>所属人员</th><th>认领时间</th><th>备注</th><th class="actions-col">操作</th>
+            <th class="col-center"><input type="checkbox" :checked="allSelected" aria-label="全选" @change="toggleAll" /></th>
+            <th>产品信息</th>
+            <th class="col-center">分组</th>
+            <th>类目</th>
+            <th class="col-right">售价</th>
+            <th class="col-center">发布店铺</th>
+            <th class="col-right">货源价格</th>
+            <th class="col-center">所属人员</th>
+            <th class="col-center">认领时间</th>
+            <th>备注</th>
+            <th class="actions-col">操作</th>
           </tr>
         </thead>
         <tbody>
           <tr v-for="row in rows" :key="row.id">
-            <td><input type="checkbox" :checked="selected.has(row.id)" :aria-label="`选择 ${row.sku}`" @change="toggle(row.id)" /></td>
+            <td class="col-center"><input type="checkbox" :checked="selected.has(row.id)" :aria-label="`选择 ${row.sku}`" @change="toggle(row.id)" /></td>
             <td>
               <div class="product-cell">
                 <img v-if="row.images && row.images[0]" :src="row.images[0]" alt="" loading="lazy" referrerpolicy="no-referrer" />
                 <div class="product-meta">
                   <div class="product-name" :title="row.title">{{ row.title }}</div>
                   <div class="product-sub">
-                    <span>SKU {{ row.sku }}</span>
-                    <template v-if="row.sourceId">
-                      <span class="source-sep">·</span>
-                      <span class="source-tag">
-                        货源:
-                        <a v-if="row.sourceLink" :href="row.sourceLink" target="_blank" class="source-link" :title="row.sourceName || '点击查看1688货源详情页'" @click.stop>1688 ({{ row.sourceId }}) ↗</a>
-                        <span v-else>1688 ({{ row.sourceId }})</span>
-                      </span>
-                    </template>
-                    <span class="source-sep">·</span>
-                    <button class="link-btn" title="在1688搜索同款货源" @click="search1688(row)">搜同款</button>
+                    <span class="sku-text">SKU {{ row.sku }}</span>
+                    <a v-if="row.sourceLink" :href="row.sourceLink" target="_blank" class="source-tag-badge" :title="row.sourceName || '打开1688货源商品页'" @click.stop>
+                      <span>1688: {{ row.sourceId }} ↗</span>
+                    </a>
+                    <span v-else-if="row.sourceId" class="source-tag-badge plain">1688: {{ row.sourceId }}</span>
                   </div>
                 </div>
               </div>
             </td>
-            <td><span class="badge">{{ row.group || '未分组' }}</span></td>
+            <td class="col-center"><span class="badge">{{ row.group || '未分组' }}</span></td>
             <td><span class="cat" :title="row.categoryPath || row.category">{{ (row.categoryPath || row.category || '').split('/').pop() || '未分类' }}</span></td>
-            <td class="numeric">¥{{ money(row.price) }}</td>
-            <td><span class="badge">{{ row.store || 'Ozon' }}</span></td>
-            <td class="numeric">
+            <td class="col-right numeric">¥{{ money(row.price) }}</td>
+            <td class="col-center"><span class="badge">{{ row.store || 'Ozon' }}</span></td>
+            <td class="col-right numeric">
               <span v-if="row.sourcePrice" :title="row.sourceName || '1688采购价'">¥{{ money(row.sourcePrice) }}</span>
               <span v-else class="dim">—</span>
             </td>
-            <td>{{ row.assignee || '未认领' }}</td>
-            <td class="time">{{ time(row.claimedAt || row.createdAt) }}</td>
+            <td class="col-center">{{ row.assignee || '未认领' }}</td>
+            <td class="col-center time">{{ time(row.claimedAt || row.createdAt) }}</td>
             <td class="note" :title="row.note">{{ row.note || '-' }}</td>
             <td class="actions-col">
               <div class="actions">
@@ -258,11 +285,11 @@ onBeforeUnmount(() => { selected.value = new Set() })
 </template>
 
 <style scoped>
-.collect-page{padding:20px 24px;color:#1f2d3d;background:#f5f7fa;min-height:100%;display:flex;flex-direction:column}
-.page-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;flex-shrink:0}
-h1{font-size:22px;font-weight:700}
+.collect-page{padding:0;color:#1f2d3d;background:#f5f7fa;height:100%;display:flex;flex-direction:column;overflow:hidden}
+.page-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;flex-shrink:0}
+h1{font-size:22px;font-weight:700;margin:0;color:#1f2d3d}
 .page-heading p{color:#8492a6;font-size:12px;margin-top:4px}
-.toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;flex-shrink:0}
+.toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;flex-shrink:0}
 .search{display:flex;align-items:center;gap:6px;background:white;border:1px solid #dcdfe6;border-radius:4px;padding:0 10px;color:#a3aebd}
 .search input{border:0;width:240px;padding:7px 0;font-size:13px}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid #dcdfe6;background:white;border-radius:4px;padding:7px 12px;font-size:13px;color:#5a6a7d;cursor:pointer;white-space:nowrap}
@@ -271,39 +298,36 @@ h1{font-size:22px;font-weight:700}
 .btn.primary{background:#1a73e8;border-color:#1a73e8;color:white}
 .btn.sm{padding:5px 10px;font-size:12px}
 .btn.danger{color:#e64545;border-color:#f3b7b7}
-.tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;flex-shrink:0}
+.tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;flex-shrink:0}
 .tab{border:1px solid #dcdfe6;background:white;border-radius:16px;padding:5px 14px;font-size:13px;color:#5a6a7d;cursor:pointer}
 .tab.active{background:#1a73e8;border-color:#1a73e8;color:white}
 .tab-count{font-size:12px;opacity:.8;margin-left:2px}
-.error{padding:10px;background:#fef0f0;color:#e64545;margin-bottom:8px;border-radius:4px}
+.error{padding:10px;background:#fef0f0;color:#e64545;margin-bottom:8px;border-radius:4px;flex-shrink:0}
 .error button{text-decoration:underline}
 .table-scroll{overflow:auto;border:1px solid #e4e8ee;border-radius:4px;background:white;flex:1;min-height:0}
 table{border-collapse:separate;border-spacing:0;width:100%;font-size:13px;table-layout:fixed}
 th,td{padding:10px 12px;border-bottom:1px solid #ebeef5;vertical-align:middle;text-align:left}
 th{font-weight:600;background:#fafbfc;color:#606266;position:sticky;top:0;z-index:2}
 td{overflow:hidden;text-overflow:ellipsis}
+.col-center{text-align:center}
+.col-right{text-align:right}
 .product-cell{display:flex;gap:10px;align-items:flex-start;overflow:visible}
-.product-cell img{width:56px;height:56px;object-fit:contain;border-radius:4px;background:#f5f7fa;flex-shrink:0}
-.product-meta{min-width:0}
+.product-cell img{width:54px;height:54px;object-fit:contain;border-radius:4px;background:#f5f7fa;flex-shrink:0}
+.product-meta{min-width:0;display:flex;flex-direction:column;gap:4px}
 .product-name{font-weight:500;line-height:1.4;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.product-sub{font-size:12px;color:#8492a6;margin-top:3px;display:flex;align-items:center;gap:4px;flex-wrap:wrap}
-.source-sep{color:#cbd5e1}
-.source-tag{display:inline-flex;align-items:center;gap:2px;color:#0284c7}
-.source-link{color:#0284c7;text-decoration:none;font-weight:500}
-.source-link:hover{text-decoration:underline}
-.product-source-actions{margin-top:5px;display:flex;align-items:center;gap:8px}
-.source-btn-link{display:inline-flex;align-items:center;gap:3px;font-size:11px;font-weight:600;color:#ea580c;background:#fff7ed;border:1px solid #fed7aa;padding:1px 6px;border-radius:4px;text-decoration:none;line-height:1.4}
-.source-btn-link:hover{background:#ffedd5;color:#c2410c}
-.link-btn{background:none;border:none;color:#1a73e8;font-size:12px;padding:0;cursor:pointer}
-.link-btn:hover{text-decoration:underline}
+.product-sub{font-size:12px;color:#8492a6;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.sku-text{color:#64748b;font-weight:500}
+.source-tag-badge{display:inline-flex;align-items:center;gap:3px;font-size:11px;font-weight:600;color:#ea580c;background:#fff7ed;border:1px solid #fed7aa;padding:1px 7px;border-radius:4px;text-decoration:none;line-height:1.4;transition:all .15s ease}
+.source-tag-badge:hover{background:#ffedd5;color:#c2410c;border-color:#fdba74}
+.source-tag-badge.plain{color:#94a3b8;background:#f8fafc;border-color:#e2e8f0}
 .dim{color:#94a3b8}
 .badge{display:inline-block;background:#f4f4f5;color:#909399;border:1px solid #ececf0;border-radius:3px;padding:2px 8px;font-size:12px}
 .cat{color:#5a6a7d}
-.numeric{text-align:right;font-variant-numeric:tabular-nums}
+.numeric{font-variant-numeric:tabular-nums}
 .time{color:#8492a6;font-size:12px}
 .note{color:#8492a6;font-size:12px}
-.actions-col{overflow:visible}
-.actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;white-space:nowrap}
+.actions-col{overflow:visible;min-width:220px}
+.actions{display:flex;align-items:center;gap:8px;flex-wrap:nowrap;white-space:nowrap}
 .link{border:0;background:none;color:#1a73e8;cursor:pointer;font-size:13px;padding:0}
 .link:hover{text-decoration:underline}
 .link.danger{color:#e64545}
@@ -313,7 +337,7 @@ td{overflow:hidden;text-overflow:ellipsis}
 .pub-processing{background:#ecf5ff;color:#1a73e8}
 .pub-published_with_errors{background:#fdf6ec;color:#e6a23c}
 .empty{text-align:center;padding:55px 20px;color:#909399}
-.footer{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 2px 0;flex-shrink:0}
+.footer{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0 0;flex-shrink:0}
 .footer-left{display:flex;align-items:center;gap:10px}
 .footer-left span,.footer-right{font-size:13px;color:#5a6a7d}
 input:focus,select:focus{outline:none;border-color:#1a73e8;box-shadow:0 0 0 2px #1a73e81f}

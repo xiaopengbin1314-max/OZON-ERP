@@ -262,7 +262,7 @@ def _merge_existing(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[
         elif key in refresh:
             if not normalize.is_empty_value(value): merged[key] = value
         elif key in user_fields:
-            if is_selection_import and key in ("price", "oldPrice", "sourcePrice", "sourceId", "sourceName", "sourceLink", "description", "richContent", "videos", "tags", "hashtags"):
+            if is_selection_import and key in ("price", "oldPrice", "sourcePrice", "sourceId", "sourceName", "sourceLink", "description", "richContent", "videos", "coverVideoUrl", "videoList", "tags", "hashtags", "weight", "weightValue", "weightUnit", "dimensions", "width", "height", "length"):
                 if not normalize.is_empty_value(value): merged[key] = value
             elif normalize.is_empty_value(merged.get(key)) and not normalize.is_empty_value(value):
                 merged[key] = value

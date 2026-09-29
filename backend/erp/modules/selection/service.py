@@ -654,6 +654,32 @@ def _asset_to_catalog_payload(session, asset, source=None, enriched=None, all_so
     category_text = str((enriched and enriched.get("categoryPath")) or asset.category or "")
     characteristics = list((enriched and enriched.get("characteristics")) or [])
 
+    w_g = num(dims.get("weight_g")) or num(pack.get("weight_g")) or None
+    l_mm = num(dims.get("length_mm")) or num(pack.get("length_mm")) or None
+    w_mm = num(dims.get("width_mm")) or num(pack.get("width_mm")) or None
+    h_mm = num(dims.get("height_mm")) or num(pack.get("height_mm")) or None
+
+    product_attrs = []
+    # 1. 标签属性 (23171)
+    if hashtags:
+        tag_str = " ".join(str(t).strip() for t in hashtags if str(t).strip())
+        if tag_str:
+            product_attrs.append({"id": 23171, "name": "Хештеги", "values": [{"value": tag_str}]})
+    # 2. 描述属性 (4191)
+    if description:
+        product_attrs.append({"id": 4191, "name": "Описание", "values": [{"value": description}]})
+    # 3. 视频属性 (21845 封面 / 21841 描述视频)
+    if videos:
+        product_attrs.append({"id": 21845, "name": "视频封面", "values": [{"value": videos[0]}]})
+        if len(videos) > 1:
+            product_attrs.append({"id": 21841, "name": "产品描述视频", "values": [{"value": v} for v in videos[1:5]]})
+    # 4. 前台解析的规格参数（材质、颜色、适用范围等）
+    for c in characteristics:
+        title_k = str(c.get("title") or "").strip()
+        val_v = str(c.get("value") or "").strip()
+        if title_k and val_v:
+            product_attrs.append({"id": None, "name": title_k, "value": val_v})
+
     return {
         "platform": "ozon",
         "title": title,
@@ -668,7 +694,10 @@ def _asset_to_catalog_payload(session, asset, source=None, enriched=None, all_so
         "hashtags": hashtags,
         "tags": hashtags,
         "videos": videos,
+        "videoList": videos[1:] if len(videos) > 1 else [],
+        "coverVideoUrl": videos[0] if videos else "",
         "characteristics": characteristics,
+        "attributes": product_attrs,
         "category": category_text,
         "categoryPath": category_text,
         "currency": "CNY",
@@ -676,10 +705,15 @@ def _asset_to_catalog_payload(session, asset, source=None, enriched=None, all_so
         "price": price_cny,
         "oldPrice": old_price_cny,
         "sourcePrice": source_price,
-        "weight": num(dims.get("weight_g")) or num(pack.get("weight_g")) or None,
-        "length": num(dims.get("length_mm")) or num(pack.get("length_mm")) or None,
-        "width": num(dims.get("width_mm")) or num(pack.get("width_mm")) or None,
-        "height": num(dims.get("height_mm")) or num(pack.get("height_mm")) or None,
+        "weight": str(w_g) if w_g else "",
+        "weightValue": w_g,
+        "weight_value": w_g,
+        "weightUnit": "g",
+        "weight_unit": "g",
+        "length": l_mm,
+        "width": w_mm,
+        "height": h_mm,
+        "dimensions": {"length": l_mm, "width": w_mm, "height": h_mm} if (l_mm or w_mm or h_mm) else {},
         "sourceId": str(offer_id or ""),
         "sourceLink": source_link,
         "sourceName": source_name,

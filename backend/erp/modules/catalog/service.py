@@ -254,12 +254,15 @@ def _merge_existing(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[
             elif key == "images" and is_selection_import and len(value or []) > len(merged.get(key) or []):
                 merged[key] = value
                 merged["detailImages"] = value[1:] if len(value or []) > 1 else []
+            elif key == "sourceLinks" and is_selection_import and value:
+                # 智选商品导入：优先使用最新的 1688 货源链接列表
+                merged[key] = value
             else:
                 merged[key] = normalize.merge_product_field(key, merged.get(key), value)
         elif key in refresh:
             if not normalize.is_empty_value(value): merged[key] = value
         elif key in user_fields:
-            if is_selection_import and key in ("price", "oldPrice", "description", "videos", "tags", "hashtags"):
+            if is_selection_import and key in ("price", "oldPrice", "sourcePrice", "sourceId", "sourceName", "sourceLink", "description", "richContent", "videos", "tags", "hashtags"):
                 if not normalize.is_empty_value(value): merged[key] = value
             elif normalize.is_empty_value(merged.get(key)) and not normalize.is_empty_value(value):
                 merged[key] = value

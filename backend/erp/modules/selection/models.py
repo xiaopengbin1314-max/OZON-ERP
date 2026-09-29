@@ -51,6 +51,7 @@ class SelectionAsset(Base):
     listing_pending_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     listing_total_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     listing_fail_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    catalog_status: Mapped[str | None] = mapped_column(String(32), nullable=True, default="")
     is_favorite: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     profit_cny: Mapped[Decimal | None] = mapped_column(Numeric(20, 6), nullable=True)
     commission_rate: Mapped[Decimal | None] = mapped_column(Numeric(12, 8), nullable=True)

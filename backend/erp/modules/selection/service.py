@@ -234,7 +234,7 @@ def asset_dict(row, source=None):
               "freight_cny", "last_mile_fee_cny", "commission_fee_cny", "ad_fee_cny", "other_fee_cny",
               "follow_seller_count",
               "listing_success_count", "listing_pending_count", "listing_total_count",
-              "listing_fail_reason", "is_favorite",
+              "listing_fail_reason", "catalog_status", "is_favorite",
               "competitor_dimensions",
               "supplier_package", "selected_source_key", "inquiry_status", "reply_status", "version")
     return {**{key: scalar(getattr(row, key)) for key in fields},
@@ -270,11 +270,17 @@ def list_assets(session, *, page=1, page_size=30, keyword="", category="", task_
         stmt = stmt.where(SelectionAsset.listing_success_count > 0)
     elif listing_status == "pending":
         stmt = stmt.where(SelectionAsset.listing_pending_count > 0)
+    elif listing_status == "imported_ozon":
+        stmt = stmt.where(SelectionAsset.catalog_status == "ozon", SelectionAsset.listing_success_count == 0)
     elif listing_status == "failed":
         stmt = stmt.where(SelectionAsset.listing_total_count > 0, SelectionAsset.listing_success_count == 0,
                           SelectionAsset.listing_pending_count == 0)
     elif listing_status == "none":
-        stmt = stmt.where(SelectionAsset.listing_total_count == 0)
+        stmt = stmt.where(
+            SelectionAsset.listing_total_count == 0,
+            SelectionAsset.listing_success_count == 0,
+            or_(SelectionAsset.catalog_status.is_(None), SelectionAsset.catalog_status == "")
+        )
     if offer_id:
         stmt = stmt.where(SelectionAsset.id.in_(
             select(SelectionSource.asset_id).where(SelectionSource.offer_id.icontains(offer_id, autoescape=True))))
@@ -574,7 +580,7 @@ def workbench_page(session, *, page=1, page_size=20, task_id="", verify_status="
     return {"rows": items, "total": total, "page": page, "pageSize": page_size}
 
 
-def _asset_to_catalog_payload(session, asset, source=None, enriched=None):
+def _asset_to_catalog_payload(session, asset, source=None, enriched=None, all_sources=None):
     """把资产映射成采集箱商品字段（供 /products/collect 契约）。
 
     数据来自：资产本体 + 选定货源 + 竞品/货源尺寸 + 买家前台补全多模态（多图/长描述/标签）。
@@ -590,8 +596,25 @@ def _asset_to_catalog_payload(session, asset, source=None, enriched=None):
         except (TypeError, ValueError):
             return None
 
-    offer_id = getattr(source, 'offer_id', '') if source is not None else ''
+    offer_id = str(getattr(source, 'offer_id', '') or '').strip()
     source_link = f"https://detail.1688.com/offer/{offer_id}.html" if offer_id else ''
+    source_title = str(getattr(source, 'title', '') or '').strip()
+    source_name = source_title if source_title else ("1688货源" if offer_id else "")
+    source_price = num(getattr(source, 'price_cny', None)) or num(asset.purchase_price_cny) or 0
+
+    # 构建完整的 1688 货源链接候选列表，首选货源排在第一位
+    source_links = []
+    seen_urls = set()
+    for s in (all_sources or ([source] if source else [])):
+        s_off = str(getattr(s, 'offer_id', '') or '').strip()
+        if s_off:
+            s_url = f"https://detail.1688.com/offer/{s_off}.html"
+            if s_url not in seen_urls:
+                seen_urls.add(s_url)
+                remark = str(getattr(s, 'title', '') or '').strip() or f"1688货源 {s_off}"
+                source_links.append({"remark": remark, "url": s_url})
+    if not source_links and source_link:
+        source_links = [{"remark": source_name, "url": source_link}]
 
     # 图片池：优先使用买家前台抓取的高清多图（限制前30张）
     images = []
@@ -628,7 +651,6 @@ def _asset_to_catalog_payload(session, asset, source=None, enriched=None):
         old_price_cny = 0
 
     title = str((enriched and enriched.get("title")) or asset.title or "")
-
     category_text = str((enriched and enriched.get("categoryPath")) or asset.category or "")
     characteristics = list((enriched and enriched.get("characteristics")) or [])
 
@@ -653,20 +675,20 @@ def _asset_to_catalog_payload(session, asset, source=None, enriched=None):
         "currencyCode": "CNY",
         "price": price_cny,
         "oldPrice": old_price_cny,
-        "sourcePrice": num(asset.purchase_price_cny) or 0,
+        "sourcePrice": source_price,
         "weight": num(dims.get("weight_g")) or num(pack.get("weight_g")) or None,
         "length": num(dims.get("length_mm")) or num(pack.get("length_mm")) or None,
         "width": num(dims.get("width_mm")) or num(pack.get("width_mm")) or None,
         "height": num(dims.get("height_mm")) or num(pack.get("height_mm")) or None,
         "sourceId": str(offer_id or ""),
         "sourceLink": source_link,
-        "sourceName": "1688货源" if offer_id else "",
-        "sourceLinks": ([{"remark": "1688货源", "url": source_link}] if source_link else []),
+        "sourceName": source_name,
+        "sourceLinks": source_links,
         "scanVersion": "selection-asset",
     }
 
 
-def assets_to_catalog(session, ids, *, enrich: bool = True):
+def assets_to_catalog(session, ids, *, enrich: bool = True, platform: str = "ozon"):
     """资产 → 采集箱（生成/合并商品草稿，可自动调用补全引擎拉取大图池、描述和标签）。"""
     from ..catalog import service as catalog_service
 
@@ -687,21 +709,29 @@ def assets_to_catalog(session, ids, *, enrich: bool = True):
 
     products, skipped = [], 0
     for asset in assets:
+        # 获取该资产的所有货源备选列表（选中的排在最前）
+        all_sources = session.scalars(select(SelectionSource).where(
+            SelectionSource.asset_id == asset.id
+        ).order_by(
+            (SelectionSource.source_key == asset.selected_source_key).desc(),
+            SelectionSource.price_cny.asc()
+        )).all()
+
         source = None
         if asset.selected_source_key:
-            source = session.scalar(select(SelectionSource).where(
-                SelectionSource.asset_id == asset.id,
-                SelectionSource.source_key == asset.selected_source_key))
-        if source is None:
-            source = session.scalar(select(SelectionSource).where(SelectionSource.asset_id == asset.id))
+            source = next((s for s in all_sources if s.source_key == asset.selected_source_key), None)
+        if source is None and all_sources:
+            source = all_sources[0]
 
         enr = enriched_by_sku.get(str(asset.competitor_sku or "").strip())
-        payload = _asset_to_catalog_payload(session, asset, source, enriched=enr)
+        payload = _asset_to_catalog_payload(session, asset, source, enriched=enr, all_sources=all_sources)
         if not payload["title"] or not payload["sku"]:
             skipped += 1
             continue
         try:
             product, _existed = catalog_service.collect_product(session, payload)
+            # 状态更新：标记资产已导入相应平台的采集箱！
+            asset.catalog_status = platform
         except Exception:  # noqa: BLE001 - 单条失败不阻断其余
             skipped += 1
             continue
@@ -712,6 +742,7 @@ def assets_to_catalog(session, ids, *, enrich: bool = True):
             "imagesCount": len(product.get("images", [])),
             "hasDescription": bool(product.get("description")),
         })
+    session.flush()
     return {"converted": len(products), "skipped": skipped, "products": products}
 
 

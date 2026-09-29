@@ -22,7 +22,7 @@ interface Asset {
   competitor_dimensions: Dimensions; supplier_package: Dimensions; selected_source: Source | null
   inquiry_status: string; reply_status: string; is_favorite: number; safety?: Safety
   listing_success_count: number; listing_pending_count: number; listing_total_count: number
-  listing_fail_reason: string | null; version: number; observed_at: string
+  listing_fail_reason: string | null; catalog_status?: string | null; version: number; observed_at: string
 }
 const router = useRouter()
 const rows = ref<Asset[]>([])
@@ -52,8 +52,11 @@ const statuses: Record<string, { value: string; label: string }[]> = {
   inquiry_status: ['未询盘', '询盘中', '待解析', '解析中', '询盘成功', '询盘失败'].map(v => ({ value: v, label: v })),
   reply_status: ['未回盘', '回盘中', '已回盘', '回盘失败'].map(v => ({ value: v, label: v })),
   listing_status: [
-    { value: 'none', label: '未上架' }, { value: 'pending', label: '上架中' },
-    { value: 'listed', label: '已上架' }, { value: 'failed', label: '上架失败' },
+    { value: 'none', label: '未上架' },
+    { value: 'imported_ozon', label: '已导入Ozon采集箱' },
+    { value: 'pending', label: '上架中' },
+    { value: 'listed', label: '已上架' },
+    { value: 'failed', label: '上架失败' },
   ],
   safety_level: [
     { value: 'safe', label: '安全' }, { value: 'warn', label: '留意' }, { value: 'risk', label: '存疑' },
@@ -132,7 +135,10 @@ function totalCost(row: Asset) {
 function listing(row: Asset) {
   if (row.listing_success_count > 0) return { label: '已上架', color: 'green' }
   if (row.listing_pending_count > 0) return { label: '上架中', color: 'blue' }
-  if (row.listing_total_count > 0) return { label: '上架失败', color: 'red' }
+  if (row.listing_total_count > 0 && row.listing_success_count === 0 && row.listing_pending_count === 0) return { label: '上架失败', color: 'red' }
+  if (row.catalog_status === 'ozon') return { label: '已导入Ozon采集箱', color: 'purple' }
+  if (row.catalog_status === 'amazon') return { label: '已导入亚马逊采集箱', color: 'orange' }
+  if (row.catalog_status) return { label: `已导入${row.catalog_status}采集箱`, color: 'purple' }
   return { label: '未上架', color: 'default' }
 }
 function inquiryColor(status: string) {
@@ -1098,6 +1104,8 @@ th.actions{background:#fafbfc;z-index:3;text-align:center}
 .negative{color:#e64545}
 .tag{display:inline-block;border-radius:3px;padding:3px 8px;font-size:12px;background:#f4f4f5;color:#909399;border:1px solid #ececf0}
 .tag.green,.tag.confirmed{background:#f0f9eb;color:#4caf50;border-color:#e1f3d8}
+.tag.purple{background:#f5f3ff;color:#7c3aed;border-color:#ddd6fe}
+.tag.orange{background:#fff7ed;color:#ea580c;border-color:#fed7aa}
 .tag.red,.tag.mismatch{background:#fef0f0;color:#e64545;border-color:#fde2e2}
 .tag.blue{background:#ecf5ff;color:#1a73e8;border-color:#d9ecff}
 .tag.unconfirmed{background:#f4f4f5;color:#909399;border-color:#ececf0}

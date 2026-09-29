@@ -144,7 +144,15 @@ function batchPublish() {
   void callLegacy('batchPublish')
 }
 function aiOptimize(item: Product) { void callLegacy('aiOptimize', item.id) }
-function search1688(item: Product) { void callLegacy('search1688', item.id) }
+function search1688(item: Product) {
+  if (item.sourceLink) {
+    window.open(item.sourceLink, '_blank')
+  } else if (item.sourceId) {
+    window.open(`https://detail.1688.com/offer/${item.sourceId}.html`, '_blank')
+  } else {
+    window.open(`https://s.1688.com/youyuan/index.htm?tab=imageSearch&imageAddress=${encodeURIComponent(item.images?.[0] || '')}`, '_blank')
+  }
+}
 function addNote(item: Product) { void callLegacy('addNote', item.id) }
 
 onMounted(load)
@@ -195,8 +203,22 @@ onBeforeUnmount(() => { selected.value = new Set() })
                 <img v-if="row.images && row.images[0]" :src="row.images[0]" alt="" loading="lazy" referrerpolicy="no-referrer" />
                 <div class="product-meta">
                   <div class="product-name" :title="row.title">{{ row.title }}</div>
-                  <div class="product-sub">SKU {{ row.sku }}<template v-if="row.sourceId"> · 货源 {{ row.sourceId }}</template></div>
-                  <button class="link" @click="search1688(row)">搜1688同款</button>
+                  <div class="product-sub">
+                    <span>SKU {{ row.sku }}</span>
+                    <template v-if="row.sourceId">
+                      <span class="source-sep">·</span>
+                      <span class="source-tag">1688:
+                        <a v-if="row.sourceLink" :href="row.sourceLink" target="_blank" class="source-link" :title="row.sourceName || '点击查看1688货源'" @click.stop>{{ row.sourceId }} ↗</a>
+                        <span v-else>{{ row.sourceId }}</span>
+                      </span>
+                    </template>
+                  </div>
+                  <div class="product-source-actions">
+                    <a v-if="row.sourceLink" :href="row.sourceLink" target="_blank" class="source-btn-link" :title="row.sourceName || '打开1688货源商品页'" @click.stop>
+                      <span>1688货源 ↗</span>
+                    </a>
+                    <button class="link-btn" @click="search1688(row)">搜1688同款</button>
+                  </div>
                 </div>
               </div>
             </td>
@@ -204,7 +226,10 @@ onBeforeUnmount(() => { selected.value = new Set() })
             <td><span class="cat" :title="row.categoryPath || row.category">{{ (row.categoryPath || row.category || '').split('/').pop() || '未分类' }}</span></td>
             <td class="numeric">¥{{ money(row.price) }}</td>
             <td><span class="badge">{{ row.store || 'Ozon' }}</span></td>
-            <td class="numeric">{{ row.sourcePrice ? '¥' + money(row.sourcePrice) : '-' }}</td>
+            <td class="numeric">
+              <span v-if="row.sourcePrice" :title="row.sourceName || '1688采购价'">¥{{ money(row.sourcePrice) }}</span>
+              <span v-else class="dim">—</span>
+            </td>
             <td>{{ row.assignee || '未认领' }}</td>
             <td class="time">{{ time(row.claimedAt || row.createdAt) }}</td>
             <td class="note" :title="row.note">{{ row.note || '-' }}</td>
@@ -264,7 +289,17 @@ td{overflow:hidden;text-overflow:ellipsis}
 .product-cell img{width:56px;height:56px;object-fit:contain;border-radius:4px;background:#f5f7fa;flex-shrink:0}
 .product-meta{min-width:0}
 .product-name{font-weight:500;line-height:1.4;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.product-sub{font-size:12px;color:#8492a6;margin-top:3px}
+.product-sub{font-size:12px;color:#8492a6;margin-top:3px;display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.source-sep{color:#cbd5e1}
+.source-tag{display:inline-flex;align-items:center;gap:2px;color:#0284c7}
+.source-link{color:#0284c7;text-decoration:none;font-weight:500}
+.source-link:hover{text-decoration:underline}
+.product-source-actions{margin-top:5px;display:flex;align-items:center;gap:8px}
+.source-btn-link{display:inline-flex;align-items:center;gap:3px;font-size:11px;font-weight:600;color:#ea580c;background:#fff7ed;border:1px solid #fed7aa;padding:1px 6px;border-radius:4px;text-decoration:none;line-height:1.4}
+.source-btn-link:hover{background:#ffedd5;color:#c2410c}
+.link-btn{background:none;border:none;color:#1a73e8;font-size:12px;padding:0;cursor:pointer}
+.link-btn:hover{text-decoration:underline}
+.dim{color:#94a3b8}
 .badge{display:inline-block;background:#f4f4f5;color:#909399;border:1px solid #ececf0;border-radius:3px;padding:2px 8px;font-size:12px}
 .cat{color:#5a6a7d}
 .numeric{text-align:right;font-variant-numeric:tabular-nums}

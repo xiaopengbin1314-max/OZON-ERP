@@ -17,7 +17,7 @@ from ...core.database import get_session
 from . import service
 from .schemas import (ConnectorCreate, ConnectorUpdate, IdsRequest, InquiryConfigBody, InquiryDimensionsBody,
                       InquiryRecordsDelete, IntakeBatch, PublishAssetsRequest, SafetyConfigBody, SourceSwitch,
-                      VerificationBatch, VerificationUpdate, WorkbenchFields)
+                      ToCatalogRequest, VerificationBatch, VerificationUpdate, WorkbenchFields)
 
 router = APIRouter(prefix="/api/selection", tags=["selection"])
 MAX_BODY = 5 * 1024 * 1024

@@ -242,17 +242,27 @@ def _merge_existing(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[
     merged = dict(existing)
     preserve = {"id", "createdAt", "status", "publishStatus", "publishTaskId", "ozonProductId"}
     user_fields = {"title", "description", "images", "detailImages", "weight", "length", "width", "height", "price", "oldPrice", "sourcePrice", "brand", "attributes", "skuAttrs", "skus", "videos", "coverVideoUrl", "sourceLinks"}
-    refresh = {"skuList", "variants", "category", "sourceLink", "sourceName", "descriptionCategoryId", "typeId", "currency", "currencyCode", "richContent", "contentType", "scannerVersion", "variantDetailCoverage"}
+    refresh = {"skuList", "variants", "category", "categoryPath", "sourceLink", "sourceName", "descriptionCategoryId", "typeId", "currency", "currencyCode", "richContent", "contentType", "scannerVersion", "variantDetailCoverage"}
     list_fields = {"images", "detailImages", "videos", "videoList", "attributes", "skuAttrs", "skus", "rows", "sourceLinks"}
+    is_selection_import = incoming.get("scanVersion") == "selection-asset"
+
     for key, value in incoming.items():
         if key in preserve: continue
         if key in list_fields:
-            if key == "attributes": merged[key] = normalize.merge_attributes_with_rich_content(merged.get(key), value)
-            else: merged[key] = normalize.merge_product_field(key, merged.get(key), value)
+            if key == "attributes":
+                merged[key] = normalize.merge_attributes_with_rich_content(merged.get(key), value)
+            elif key == "images" and is_selection_import and len(value or []) > len(merged.get(key) or []):
+                merged[key] = value
+                merged["detailImages"] = value[1:] if len(value or []) > 1 else []
+            else:
+                merged[key] = normalize.merge_product_field(key, merged.get(key), value)
         elif key in refresh:
             if not normalize.is_empty_value(value): merged[key] = value
         elif key in user_fields:
-            if normalize.is_empty_value(merged.get(key)) and not normalize.is_empty_value(value): merged[key] = value
+            if is_selection_import and key in ("price", "oldPrice", "description", "videos", "tags", "hashtags"):
+                if not normalize.is_empty_value(value): merged[key] = value
+            elif normalize.is_empty_value(merged.get(key)) and not normalize.is_empty_value(value):
+                merged[key] = value
         elif normalize.is_empty_value(merged.get(key)) and not normalize.is_empty_value(value):
             merged[key] = value
     if isinstance(merged.get("skus"), list) and merged["skus"]:

@@ -276,11 +276,20 @@ def batch_fetch_product_details(skus: list[str], timeout_sec: int = 60) -> dict[
                 page = browser.new_page()
                 first_sku = clean_skus[0]
                 try:
-                    page.goto(f"https://www.ozon.ru/product/{first_sku}/", wait_until="commit", timeout=timeout_sec * 1000)
+                    page.goto(f"https://www.ozon.ru/product/{first_sku}/", wait_until="domcontentloaded", timeout=timeout_sec * 1000)
                 except Exception as e:
                     logger.debug("[OzonEnricher] 页面导航等待: %s", e)
-                # 等待盾自解放行
-                page.wait_for_timeout(6500)
+                # 轮询等待 Ozon 反爬盾自解跳转完成（URL 不含 challenge 且标题离开 Antibot）
+                for _ in range(25):
+                    page.wait_for_timeout(1000)
+                    try:
+                        cur_url = page.url
+                        cur_title = page.title()
+                        if "challenge" not in cur_url and "Antibot" not in cur_title:
+                            break
+                    except Exception:
+                        pass
+                page.wait_for_timeout(1000)
 
                 for sku in clean_skus:
                     t0 = time.time()

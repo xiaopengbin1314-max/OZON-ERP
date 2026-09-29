@@ -593,7 +593,19 @@ def _asset_to_catalog_payload(session, asset, source=None):
     offer_id = getattr(source, 'offer_id', '') if source is not None else ''
     source_link = f"https://detail.1688.com/offer/{offer_id}.html" if offer_id else ''
     images = [url for url in [asset.image_url] if url]
-    price_rub = num(asset.suggested_price_rub) or num(asset.current_price_rub)
+
+    # 价格换算：智选资产的售价以卢布（RUB）记录，采集箱以人民币（CNY）为业务基准
+    rate = num(asset.cny_to_rub) or 12.5
+    price_rub = num(asset.suggested_price_rub) or num(asset.current_price_rub) or 0
+    # 换算为人民币售价
+    price_cny = round(price_rub / rate, 2) if (price_rub and rate > 0) else 0
+
+    # 划线原价：必须严格大于售价，自动加上 30% 溢价（保障 Ozon 审核通过并显示折扣标签）
+    if price_cny > 0:
+        old_price_cny = round(price_cny * 1.3, 2)
+    else:
+        old_price_cny = 0
+
     return {
         "platform": "ozon",
         "title": str(asset.title or ""),
@@ -602,8 +614,10 @@ def _asset_to_catalog_payload(session, asset, source=None):
         "offerId": str(offer_id or asset.competitor_sku or ""),
         "images": images,
         "category": str(asset.category or ""),
-        "price": price_rub or 0,
-        "oldPrice": num(asset.current_price_rub) or 0,
+        "currency": "CNY",
+        "currencyCode": "CNY",
+        "price": price_cny,
+        "oldPrice": old_price_cny,
         "sourcePrice": num(asset.purchase_price_cny) or 0,
         "weight": num(dims.get("weight_g")) or num(pack.get("weight_g")) or None,
         "length": num(dims.get("length_mm")) or num(pack.get("length_mm")) or None,

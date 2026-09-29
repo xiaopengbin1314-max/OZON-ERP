@@ -426,9 +426,15 @@ def refresh_task(session,task_id):
         ok_statuses = {'imported','active','completed'}
         bad_statuses = {'error','failed','rejected'}
         if statuses and all(x in ok_statuses for x in statuses):
-            task.status='published'
-            catalog_service.update_product(session, task.product_id, {'status': 'published', 'publishStatus': 'published', 'publishTaskId': task.id, 'ozonProductId': ozon_ids[0] if ozon_ids else None})
-            _apply_stock_if_configured(session, task, items, cid, key)
+            # 只有没有致命错误（如 old_price_less_than_price 等）且 Ozon 正常导入时才视为发布成功并设库存
+            if not item_errors:
+                task.status='published'
+                catalog_service.update_product(session, task.product_id, {'status': 'published', 'publishStatus': 'published', 'publishTaskId': task.id, 'ozonProductId': ozon_ids[0] if ozon_ids else None})
+                _apply_stock_if_configured(session, task, items, cid, key)
+            else:
+                task.status='published_with_errors'
+                task.error='; '.join(item_errors[:3])
+                catalog_service.update_product(session, task.product_id, {'status': 'published', 'publishStatus': 'published', 'publishTaskId': task.id, 'ozonProductId': ozon_ids[0] if ozon_ids else None})
         elif statuses and all(x in {'skipped'} for x in statuses):
             # 全部被 Ozon 跳过（通常是重复货号或类目校验不通过）
             task.status='skipped';task.error='; '.join(item_errors) or 'Ozon 已跳过该商品'

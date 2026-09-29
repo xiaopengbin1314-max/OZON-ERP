@@ -1809,12 +1809,37 @@ def build_ozon_product_item(product, store_id=None, schema=None, currency_code=N
     raw_title = str(product.get('title', '') or '')
     cleaned_title = re.sub(r'(?i)\bozon\b', '', raw_title).strip() or raw_title
 
+    # 价格防御：确保 price 为有效数值字符串，且 old_price 必须严格大于 price
+    raw_p = product.get('price')
+    try:
+        f_price = float(raw_p) if raw_p not in (None, '') else 0.0
+    except (ValueError, TypeError):
+        f_price = 0.0
+
+    raw_op = product.get('oldPrice')
+    try:
+        f_old_price = float(raw_op) if raw_op not in (None, '') else 0.0
+    except (ValueError, TypeError):
+        f_old_price = 0.0
+
+    # 如果划线原价小于等于现价，自动生成 30% 的折扣划线价，确保 Ozon 审核建卡通过
+    if f_price > 0:
+        if f_old_price <= f_price:
+            f_old_price = round(f_price * 1.3, 2)
+            old_price_str = f"{f_old_price:.2f}"
+        else:
+            old_price_str = str(raw_op or '')
+        price_str = str(raw_p or '')
+    else:
+        price_str = str(raw_p or '')
+        old_price_str = str(raw_op or '') if f_old_price > f_price else ''
+
     item = {
         'name': cleaned_title,
         'offer_id': first_sku_code or str(product.get('id', '')),
         'description_category_id': product.get('descriptionCategoryId'),
         'type_id': product.get('typeId'),
-        'price': str(product.get('price', '') or ''),
+        'price': price_str,
         'currency_code': currency_code,
         'vat': VAT_MAP.get(str(product.get('vatRate', '')), '0'),
         'weight': _as_weight(product),
@@ -1828,9 +1853,8 @@ def build_ozon_product_item(product, store_id=None, schema=None, currency_code=N
         'attributes': build_ozon_attributes(product_attrs),
     }
 
-    old_price = product.get('oldPrice') or ''
-    if old_price:
-        item['old_price'] = str(old_price)
+    if old_price_str:
+        item['old_price'] = old_price_str
 
     description = product.get('description') or ''
     if description:

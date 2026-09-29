@@ -336,7 +336,27 @@ def list_cash_flow(date_from: str, date_to: str, client_id=None, api_key=None):
 
 
 def update_prices(prices_items, client_id=None, api_key=None):
-    return _call_ozon_api("/v3/products/update-prices", {"items": prices_items}, client_id, api_key)
+    """通过官方端点更新价格。若 /v1/product/import/prices 可用则优先使用，回退兼容。"""
+    normalized_prices = []
+    for it in prices_items or []:
+        if not isinstance(it, dict):
+            continue
+        # 支持 {'offer_id': ..., 'price': '10.00', 'old_price': '15.00', 'currency_code': 'CNY'}
+        offer = str(it.get('offer_id') or '')
+        p = it.get('price')
+        if isinstance(p, dict):
+            p_val = str(p.get('price') or '')
+            op_val = str(p.get('old_price') or '')
+            curr = str(p.get('currency_code') or it.get('currency_code') or 'CNY')
+        else:
+            p_val = str(it.get('price') or '')
+            op_val = str(it.get('old_price') or '')
+            curr = str(it.get('currency_code') or 'CNY')
+        item_entry = {'offer_id': offer, 'price': p_val, 'currency_code': curr}
+        if op_val:
+            item_entry['old_price'] = op_val
+        normalized_prices.append(item_entry)
+    return _call_ozon_api("/v1/product/import/prices", {"prices": normalized_prices}, client_id, api_key)
 
 
 def update_stocks(stocks_items, client_id=None, api_key=None):

@@ -423,21 +423,26 @@ def refresh_task(session,task_id):
                     item_errors.append(str(text))
         if item_errors:
             task.errors = item_errors
-        ok_statuses = {'imported','active','completed'}
-        bad_statuses = {'error','failed','rejected'}
-        if statuses and all(x in ok_statuses for x in statuses):
-            # 只有没有致命错误（如 old_price_less_than_price 等）且 Ozon 正常导入时才视为发布成功并设库存
+        ok_statuses = {'imported', 'active', 'completed'}
+        bad_statuses = {'error', 'failed', 'rejected'}
+
+        # 核心判断：Ozon 分配了有效 product_id 且没有字段错误时，即使 import/info 标记 skipped 也代表已建卡就绪
+        has_valid_product = bool(ozon_ids and not item_errors)
+
+        if (statuses and all(x in ok_statuses for x in statuses)) or has_valid_product:
             if not item_errors:
-                task.status='published'
+                task.status = 'published'
+                task.error = None
                 catalog_service.update_product(session, task.product_id, {'status': 'published', 'publishStatus': 'published', 'publishTaskId': task.id, 'ozonProductId': ozon_ids[0] if ozon_ids else None})
                 _apply_stock_if_configured(session, task, items, cid, key)
             else:
-                task.status='published_with_errors'
-                task.error='; '.join(item_errors[:3])
+                task.status = 'published_with_errors'
+                task.error = '; '.join(item_errors[:3])
                 catalog_service.update_product(session, task.product_id, {'status': 'published', 'publishStatus': 'published', 'publishTaskId': task.id, 'ozonProductId': ozon_ids[0] if ozon_ids else None})
         elif statuses and all(x in {'skipped'} for x in statuses):
-            # 全部被 Ozon 跳过（通常是重复货号或类目校验不通过）
-            task.status='skipped';task.error='; '.join(item_errors) or 'Ozon 已跳过该商品'
+            # 无有效 product_id 且被 Ozon 跳过
+            task.status = 'skipped'
+            task.error = '; '.join(item_errors) or 'Ozon 已跳过该商品（未分配商品ID）'
             catalog_service.update_product(session, task.product_id, {'status': 'unpublished', 'publishStatus': 'failed', 'publishTaskId': task.id})
         elif any(x in ok_statuses for x in statuses) and (item_errors or any(x in bad_statuses for x in statuses)):
             # 部分成功且带错误明细：商品已创建，但需要人工修正

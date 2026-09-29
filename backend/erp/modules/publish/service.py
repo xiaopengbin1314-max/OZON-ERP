@@ -223,12 +223,17 @@ def _prepare_product_for_publish(session, product, publish_mode, price_offset, s
                 product['videos'] = enr['videos']
             if enr.get('title') and not product.get('title'):
                 product['title'] = enr['title']
+            if enr.get('characteristics') and not product.get('characteristics'):
+                product['characteristics'] = enr['characteristics']
+            if enr.get('categoryPath') and not product.get('categoryPath'):
+                product['categoryPath'] = enr['categoryPath']
             # 同步写回数据库，让采集箱也留存完整的全量商品详情
             if product.get('id'):
                 catalog_service.update_product(session, product['id'], {
                     'images': product.get('images', []),
                     'description': product.get('description', ''),
                     'detailImages': product.get('images', [])[1:],
+                    'categoryPath': product.get('categoryPath', ''),
                 })
         except Exception as enr_err:  # noqa: BLE001 - 补全异常降级不阻断
             print(f'[发布] 买家前台补全异常（安全降级使用已有底稿）: {enr_err}')

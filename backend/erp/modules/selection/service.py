@@ -622,6 +622,9 @@ def _asset_to_catalog_payload(session, asset, source=None, enriched=None):
 
     title = str((enriched and enriched.get("title")) or asset.title or "")
 
+    category_text = str((enriched and enriched.get("categoryPath")) or asset.category or "")
+    characteristics = list((enriched and enriched.get("characteristics")) or [])
+
     return {
         "platform": "ozon",
         "title": title,
@@ -634,7 +637,9 @@ def _asset_to_catalog_payload(session, asset, source=None, enriched=None):
         "hashtags": hashtags,
         "tags": hashtags,
         "videos": videos,
-        "category": str(asset.category or ""),
+        "characteristics": characteristics,
+        "category": category_text,
+        "categoryPath": category_text,
         "currency": "CNY",
         "currencyCode": "CNY",
         "price": price_cny,

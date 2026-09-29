@@ -1803,6 +1803,20 @@ def build_ozon_product_item(product, store_id=None, schema=None, currency_code=N
         product_attrs.append({'id': 4389, 'name': 'Страна-изготовитель', 'dictionary_value_id': 90296})
         existing_attr_ids.add(4389)
 
+    # 7. 规格参数与特征映射（将采集到的材质、颜色、尺寸等键值对合入属性列表）
+    chars = product.get('characteristics') or []
+    if isinstance(chars, list):
+        for c in chars:
+            if not isinstance(c, dict):
+                continue
+            title_k = str(c.get('title') or '').strip()
+            val_v = str(c.get('value') or '').strip()
+            if not title_k or not val_v:
+                continue
+            # 若尚未映射为数字 ID，先保留为命名属性交由后续 match_attributes_by_name 处理
+            if not any(a.get('name') == title_k for a in product_attrs if isinstance(a, dict)):
+                product_attrs.append({'id': None, 'name': title_k, 'value': val_v})
+
     if currency_code is None:
         currency_code = _get_store_currency(schema.session, store_id) or _default_currency()
 

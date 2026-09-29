@@ -120,7 +120,18 @@ async function callLegacy(fn: string, ...args: unknown[]) {
   } catch (e) { toast((e as Error).message, 'error') }
   finally { busy.value = false }
 }
-function editProduct(item: Product) { void callLegacy('editProduct', item.id) }
+async function editProduct(item: Product) {
+  busy.value = true
+  try {
+    const res = await http.get<{ code: number; data: any }>(`/api/products/${item.id}`)
+    const fullProduct = (res.data && res.data.data) ? res.data.data : item
+    void callLegacy('editProduct', item.id, { product: fullProduct })
+  } catch {
+    void callLegacy('editProduct', item.id, { product: item })
+  } finally {
+    busy.value = false
+  }
+}
 function addProduct() { void callLegacy('showAddProductDialog') }
 function publishOne(item: Product) { void callLegacy('publishProduct', item.id) }
 function batchPublish() {

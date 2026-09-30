@@ -259,7 +259,7 @@ function loadProducts() {
     _syncedProductIds.clear();
 
     if (products.length === 0) {
-      tbody.innerHTML = '';
+      if (tbody) tbody.innerHTML = '';
       if (emptyEl) emptyEl.style.display = 'flex';
       if (footerBar) footerBar.style.display = 'none';
       updateTabCounts();
@@ -291,6 +291,14 @@ function renderTable() {
   }
 
   if (totalEl) totalEl.textContent = filtered.length;
+
+  if (!tbody) {
+    // Vue 模式下列表由 Vue 驱动，通知更新
+    try {
+      window.dispatchEvent(new CustomEvent('geekozon:collect-updated'));
+    } catch {}
+    return;
+  }
 
   if (filtered.length === 0) {
     tbody.innerHTML = `<tr><td colspan="11" class="table-empty-row">暂无符合条件的数据</td></tr>`;
@@ -755,51 +763,153 @@ async function editProduct(id, opts = {}) {
           </div>
         </div>
 
-        <!-- 右侧：锚点菜单 + 滚动编辑区 -->
-        <div class="edit-main">
-          <ul class="scroll-menu-nav" id="editAnchorMenu">
-            <li class="scroll-menu-nav__item is-active" data-section="basic" onclick="scrollToSection('basic')"><div>基本信息</div></li>
-            <li class="scroll-menu-nav__item" data-section="category" onclick="scrollToSection('category')"><div>类目&属性</div></li>
-            <li class="scroll-menu-nav__item" data-section="images" onclick="scrollToSection('images')"><div>产品图片</div></li>
-            <li class="scroll-menu-nav__item" data-section="video" onclick="scrollToSection('video')"><div>产品视频</div></li>
-            <li class="scroll-menu-nav__item" data-section="other" onclick="scrollToSection('other')"><div>其他信息</div></li>
-            <li class="scroll-menu-nav__item" data-section="source" onclick="scrollToSection('source')"><div>货源链接</div></li>
-          </ul>
+        <!-- 右侧：按毛子ERP风格排版的编辑主区 -->
+        <div class="edit-main maoz-edit-main">
+          <div class="edit-content maoz-edit-content" id="editContent">
 
-          <div class="edit-content" id="editContent">
+            <!-- 1. 主要信息 -->
+            <div class="edit-panel maoz-panel active" data-panel="basic" id="section-basic">
+              <div class="maoz-section-header">
+                <h2 class="maoz-section-title">主要信息</h2>
+              </div>
 
-            <!-- 基本信息 -->
-            <div class="edit-panel" data-panel="basic" id="section-basic">
-              <div class="edit-panel-box">
+              <!-- 上架店铺 -->
+              <div class="maoz-form-row">
+                <label class="maoz-form-label"><span class="maoz-required">*</span>上架店铺：</label>
+                <div class="maoz-form-control">
+                  <select id="editStore" class="maoz-select">
+                    <option value="${escapeAttr(product.store || '')}">${escapeHtml(product.store || '默认店铺 (OZ-WPF-01)')}</option>
+                  </select>
+                </div>
+              </div>
 
-              <!-- 产品标题 -->
-              <div class="jx-form-item asterisk-left jx-form-item--label-top">
-                <label class="jx-form-item__label">
-                  <span>产品标题</span>
-                  <button type="button" class="pro-button-ai label-operator" onclick="aiGenerateField('title')">
-                    <i data-lucide="sparkles" style="width:14px;height:14px;"></i>AI生成
-                  </button>
-                  <button type="button" class="pro-button-plain" onclick="document.getElementById('editTitle').value='';updateTitleCount()">重置标题</button>
-                </label>
-                <div class="jx-form-item__content">
-                  <div class="chat-gpt-panel is-title">
-                    <div class="jx-input jx-input--small jx-input--suffix pro-input">
-                      <div class="jx-input__wrapper">
-                        <input class="jx-input__inner" type="text" maxlength="200" id="editTitle" oninput="updateTitleCount()" value="${escapeAttr(product.title || '')}" placeholder="">
-                        <span class="jx-input__suffix">
-                          <span class="jx-input__suffix-inner">
-                            <a href="javascript:;" class="jx-link upper-first-tag" onclick="toUpperCaseFirst()" title="首字母大写">Abc</a>
-                            <div class="jx-divider jx-divider--vertical word-limit-divider"></div>
-                            <span class="jx-input__count"><span class="jx-input__count-inner" id="titleCount">${(product.title || '').length} / 200</span></span>
-                          </span>
-                        </span>
-                      </div>
+              <!-- 产品类目 -->
+              <div class="maoz-form-row">
+                <label class="maoz-form-label"><span class="maoz-required">*</span>产品类目：</label>
+                <div class="maoz-form-control">
+                  <div class="maoz-category-box">
+                    <span class="maoz-category-breadcrumb" id="editCategoryBreadcrumb">${escapeHtml((product.categoryMatch && product.categoryMatch.matched) ? (product.categoryMatch.label || '') : (product.category || '-'))}</span>
+                    ${(product.categoryMatch && product.categoryMatch.matched) ? `<span class="maoz-cat-badge-ai">自动匹配</span>` : ''}
+                    ${(product.categoryMatch && !product.categoryMatch.matched && product.category) ? `<span class="cat-match-badge cat-match-badge-low" title="未自动匹配到Ozon类目">待匹配</span>` : ''}
+                    <button type="button" class="maoz-btn-link" onclick="openCategorySelector()">修改类目</button>
+                  </div>
+                  ${(product.categoryMatch && product.categoryMatch.matched && product.category && product.category !== product.categoryMatch.label) ? `<div class="cat-source-hint">原始分类: ${escapeHtml(product.category)}</div>` : ''}
+                  <input type="hidden" id="editCategoryValue" value="${escapeAttr((product.categoryMatch && product.categoryMatch.matched) ? (product.categoryMatch.label || '') : (product.category || ''))}">
+                  <div class="maoz-cat-hint" id="editProductType" style="margin-top:6px;">
+                    商品类型：${escapeHtml(product.typeName || (product.typeId ? `Type ID ${product.typeId}` : '-'))}
+                  </div>
+                </div>
+              </div>
+
+              <!-- 标题 -->
+              <div class="maoz-form-row">
+                <label class="maoz-form-label"><span class="maoz-required">*</span>标题：</label>
+                <div class="maoz-form-control">
+                  <div class="maoz-title-input-box">
+                    <div class="maoz-input-wrapper">
+                      <input class="maoz-input" type="text" maxlength="200" id="editTitle" oninput="updateTitleCount()" value="${escapeAttr(product.title || '')}" placeholder="请输入商品标题">
+                      <span class="maoz-input-suffix">
+                        <a href="javascript:;" class="maoz-link-upper" onclick="toUpperCaseFirst()" title="首字母大写">Abc</a>
+                        <span class="maoz-divider"></span>
+                        <span class="maoz-count" id="titleCount">${(product.title || '').length} / 200</span>
+                      </span>
                     </div>
-                    <div>
-                      <div class="tips-box">1、每个SKU优先使用SKU标题(可在SKU列表模块进行维护)，当无SKU标题时，则使用SPU标题</div>
-                      <div class="tips-box">2、若不设置标题，Ozon官方会根据产品信息自动生成标题</div>
+                    <div class="maoz-btn-group-inline">
+                      <button type="button" class="maoz-btn-ai" onclick="aiGenerateField('title')">
+                        <i data-lucide="sparkles" style="width:14px;height:14px;"></i>AI生成
+                      </button>
+                      <button type="button" class="maoz-btn-trans" onclick="oneClickTranslate(window._editingProduct)">
+                        <i data-lucide="languages" style="width:14px;height:14px;"></i>翻译
+                      </button>
+                      <button type="button" class="maoz-btn-icon-subtle" title="重置标题" onclick="document.getElementById('editTitle').value='';updateTitleCount()">
+                        <i data-lucide="rotate-ccw" style="width:14px;height:14px;"></i>
+                      </button>
                     </div>
                   </div>
+                  <div class="maoz-tips-group">
+                    <div>1、每个SKU优先使用SKU标题(可在变体设置模块进行维护)，当无SKU标题时，则使用SPU标题</div>
+                    <div>2、若不设置标题，Ozon官方会根据产品信息自动生成标题</div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 品牌 -->
+              <div class="maoz-form-row">
+                <label class="maoz-form-label"><span class="maoz-required">*</span>品牌：</label>
+                <div class="maoz-form-control">
+                  <input type="text" class="maoz-input" id="editBrand" value="${escapeAttr(product.brand || '无品牌')}" placeholder="请输入品牌或选择无品牌">
+                </div>
+              </div>
+
+              <!-- 包装重量 -->
+              <div class="maoz-form-row">
+                <label class="maoz-form-label"><span class="maoz-required">*</span>包装重量：</label>
+                <div class="maoz-form-control">
+                  <div class="maoz-inline-items">
+                    <div class="maoz-input-unit-box">
+                      <input type="number" class="maoz-input maoz-input-number" id="editWeight" placeholder="重量" value="${escapeAttr(product.weight ?? '')}">
+                      <span class="maoz-unit-tag">g</span>
+                    </div>
+                    <span class="maoz-red-tip">注意单位是克</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 包装尺寸 -->
+              <div class="maoz-form-row">
+                <label class="maoz-form-label"><span class="maoz-required">*</span>包装尺寸：</label>
+                <div class="maoz-form-control">
+                  <div class="maoz-inline-items">
+                    <div class="maoz-input-unit-box">
+                      <input type="number" class="maoz-input maoz-input-number-sm" id="editLength" placeholder="长" value="${escapeAttr(product.length ?? '')}">
+                      <span class="maoz-unit-tag">mm</span>
+                    </div>
+                    <span class="maoz-cross-sign">×</span>
+                    <div class="maoz-input-unit-box">
+                      <input type="number" class="maoz-input maoz-input-number-sm" id="editWidth" placeholder="宽" value="${escapeAttr(product.width ?? '')}">
+                      <span class="maoz-unit-tag">mm</span>
+                    </div>
+                    <span class="maoz-cross-sign">×</span>
+                    <div class="maoz-input-unit-box">
+                      <input type="number" class="maoz-input maoz-input-number-sm" id="editHeight" placeholder="高" value="${escapeAttr(product.height ?? '')}">
+                      <span class="maoz-unit-tag">mm</span>
+                    </div>
+                    <span class="maoz-red-tip">注意单位是毫米</span>
+                  </div>
+                  <div id="spuDimsGrid" style="display:none;"></div>
+                  <div id="skuDimsHint" style="display:${(!product.packageMode || product.packageMode === 'sku') ? 'block' : 'none'};color:var(--text-tertiary);font-size:12px;margin-top:6px;">按SKU设置模式下，可在下方"变体设置"表格中维护各SKU独立重量尺寸</div>
+                  <div class="volume-calc" id="volumeCalc"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 2. 产品属性 -->
+            <div class="edit-panel maoz-panel active" data-panel="attributes" id="section-attributes">
+              <div class="maoz-section-header flex items-center justify-between">
+                <div class="flex items-center gap-3">
+                  <h2 class="maoz-section-title">产品属性</h2>
+                  <button type="button" class="maoz-btn-purple-sm" onclick="Toast.show('已为您展示该类目全部属性','info')">
+                    <i data-lucide="sliders-horizontal" style="width:13px;height:13px;"></i> 填写更多属性
+                  </button>
+                </div>
+              </div>
+
+              <!-- 型号名称类目属性：作为通用属性，由类目属性加载时自动适配 -->
+              <div id="modelAttr"></div>
+
+              <!-- #主题标签 -->
+              <div class="maoz-form-row" id="maozHashtagsRow">
+                <label class="maoz-form-label">#主题标签：</label>
+                <div class="maoz-form-control">
+                  <div class="maoz-tags-container" id="maozTagsContainer"></div>
+                </div>
+              </div>
+
+              <!-- 条形码 -->
+              <div class="maoz-form-row">
+                <label class="maoz-form-label">条形码：</label>
+                <div class="maoz-form-control">
+                  <input type="text" class="maoz-input" id="editBarcode" value="${escapeAttr(product.barcode || '')}" placeholder="请输入条形码">
                 </div>
               </div>
 
@@ -809,13 +919,10 @@ async function editProduct(id, opts = {}) {
               <!-- JSON富内容（Rich-контент JSON）：作为通用属性，由类目属性加载时自动适配 -->
               <div id="richContentAttr"></div>
 
-              <!-- 型号名称类目属性：作为通用属性，由类目属性加载时自动适配 -->
-              <div id="modelAttr"></div>
-
               <!-- VAT增值税 -->
-              <div class="jx-form-item asterisk-left jx-form-item--label-top is-required">
-                <label class="jx-form-item__label"><span>VAT增值税</span></label>
-                <div class="jx-form-item__content">
+              <div class="maoz-form-row">
+                <label class="maoz-form-label"><span class="maoz-required">*</span>VAT增值税：</label>
+                <div class="maoz-form-control">
                   <div class="pro-radio-group is-horizontal">
                     <div class="jx-radio-group" id="vatRadioGroup">
                       <label class="jx-radio jx-radio--small${!product.vatRate || product.vatRate === '' ? ' is-checked' : ''}">
@@ -844,112 +951,55 @@ async function editProduct(id, opts = {}) {
                 </div>
               </div>
 
-              <!-- 包裹重量尺寸 -->
-              <div class="jx-form-item asterisk-left jx-form-item--label-top is-required package-info-form-item">
-                <label class="jx-form-item__label"><span>包裹重量尺寸</span></label>
-                <div class="jx-form-item__content">
-                  <div class="pro-radio-group is-horizontal">
-                    <div class="jx-radio-group package-info-box">
-                      <label class="jx-radio jx-radio--small${product.packageMode === 'spu' ? ' is-checked' : ''}">
-                        <span class="jx-radio__input${product.packageMode === 'spu' ? ' is-checked' : ''}">
-                          <input class="jx-radio__original" name="packageMode" type="radio" value="spu" ${product.packageMode === 'spu' ? 'checked' : ''} onchange="updatePackageMode(this)">
-                          <span class="jx-radio__inner"></span>
-                        </span>
-                        <span class="jx-radio__label">按SPU设置 <i class="pro-icon-question" title="所有SKU共享同一组重量尺寸">?</i></span>
-                      </label>
-                      <label class="jx-radio jx-radio--small${(!product.packageMode || product.packageMode === 'sku') ? ' is-checked' : ''}">
-                        <span class="jx-radio__input${(!product.packageMode || product.packageMode === 'sku') ? ' is-checked' : ''}">
-                          <input class="jx-radio__original" name="packageMode" type="radio" value="sku" ${(!product.packageMode || product.packageMode === 'sku') ? 'checked' : ''} onchange="updatePackageMode(this)">
-                          <span class="jx-radio__inner"></span>
-                        </span>
-                        <span class="jx-radio__label">按SKU设置 <i class="pro-icon-question" title="每个SKU有独立的重量尺寸，在SKU表格中填写">?</i></span>
-                      </label>
-                    </div>
+              <!-- 公共属性 / 类目属性 -->
+              <div class="maoz-form-row">
+                <label class="maoz-form-label">类目属性：</label>
+                <div class="maoz-form-control">
+                  <div id="attrList">
+                    <div style="text-align:center;color:var(--text-tertiary);padding:16px 0;font-size:13px;">请先选择商品类目</div>
                   </div>
-                  <div class="dims-grid" id="spuDimsGrid" style="${(!product.packageMode || product.packageMode === 'sku') ? 'display:none;' : ''}">
-                    <div class="dim-item">
-                      <span class="dim-label">重量(g)</span>
-                      <input type="number" class="form-input dim-input" id="editWeight" placeholder="-" value="${escapeAttr(product.weight ?? '')}">
-                    </div>
-                    <div class="dim-item">
-                      <span class="dim-label">长(mm)</span>
-                      <input type="number" class="form-input dim-input" id="editLength" placeholder="-" value="${escapeAttr(product.length ?? '')}">
-                    </div>
-                    <div class="dim-item">
-                      <span class="dim-label">宽(mm)</span>
-                      <input type="number" class="form-input dim-input" id="editWidth" placeholder="-" value="${escapeAttr(product.width ?? '')}">
-                    </div>
-                    <div class="dim-item">
-                      <span class="dim-label">高(mm)</span>
-                      <input type="number" class="form-input dim-input" id="editHeight" placeholder="-" value="${escapeAttr(product.height ?? '')}">
-                    </div>
-                  </div>
-                  <div id="skuDimsHint" style="display:${(!product.packageMode || product.packageMode === 'sku') ? 'block' : 'none'};color:var(--text-tertiary);font-size:12px;margin-top:6px;">按SKU设置模式下，请在下方"类目&属性"区块的SKU表格中填写每个SKU的重量和尺寸</div>
-                  <div class="volume-calc" id="volumeCalc"></div>
                 </div>
-              </div>
-
               </div>
             </div>
 
-            <!-- 类目&属性 -->
-            <div class="edit-panel" data-panel="category" id="section-category">
-              <div class="edit-panel-box">
-
-              <div class="form-group">
-                <label class="form-label">商品类目 <span class="required">*</span></label>
-                <div class="category-path">
-                  <span class="category-breadcrumb" id="editCategoryBreadcrumb">${escapeHtml((product.categoryMatch && product.categoryMatch.matched) ? (product.categoryMatch.label || '') : (product.category || '-'))}</span>
-                  ${(product.categoryMatch && product.categoryMatch.matched) ? `<span class="cat-match-badge cat-match-badge-${product.categoryMatch.confidence}" title="匹配置信度: ${product.categoryMatch.confidence === 'high' ? '高' : '中'}">自动匹配</span>` : ''}
-                  ${(product.categoryMatch && !product.categoryMatch.matched && product.category) ? `<span class="cat-match-badge cat-match-badge-low" title="未自动匹配到Ozon类目">待匹配</span>` : ''}
-                  <button class="action-link" onclick="openCategorySelector()">修改类目</button>
+            <!-- 3. 变体设置 -->
+            <div class="edit-panel maoz-panel active" data-panel="variants" id="section-variants">
+              <div class="maoz-section-header flex items-center justify-between">
+                <div class="flex items-center gap-3">
+                  <h2 class="maoz-section-title">变体设置</h2>
+                  <button type="button" class="maoz-btn-primary-outline-sm" onclick="showAddSkuAttrDialog()">
+                    <i data-lucide="plus" style="width:13px;height:13px;"></i> 添加变体
+                  </button>
                 </div>
-                ${(product.categoryMatch && product.categoryMatch.matched && product.category && product.category !== product.categoryMatch.label) ? `<div class="cat-source-hint">原始分类: ${escapeHtml(product.category)}</div>` : ''}
-                <input type="hidden" id="editCategoryValue" value="${escapeAttr((product.categoryMatch && product.categoryMatch.matched) ? (product.categoryMatch.label || '') : (product.category || ''))}">
-                <div class="cat-source-hint" id="editProductType" style="margin-top:6px;">
-                  商品类型：${escapeHtml(product.typeName || (product.typeId ? `Type ID ${product.typeId}` : '-'))}
-                </div>
-              </div>
-
-              <!-- 公共属性 -->
-              <div class="form-group">
-                <label class="form-label">公共属性</label>
-                <div id="attrList">
-                  <div style="text-align:center;color:var(--text-tertiary);padding:16px 0;font-size:13px;">请先选择商品类目</div>
+                <div class="flex items-center gap-2">
+                  <label class="maoz-checkbox-label">
+                    <input type="checkbox" id="autoColorSample" checked>
+                    <span>自动颜色样本</span>
+                  </label>
                 </div>
               </div>
 
               <!-- 销售属性/SKU信息 -->
-              <div class="form-group">
+              <div class="maoz-sub-section">
                 <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
-                  <label class="form-label" style="margin:0;">销售属性/SKU信息</label>
-                  <select id="skuTemplateSelect" style="font-size:12px;padding:4px 24px 4px 8px;border-radius:6px;border:1px solid var(--border-color);background:var(--bg-primary);color:var(--text-primary);cursor:pointer;appearance:none;background-image:url('data:image/svg+xml;utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2212%22 height=%2212%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22%23999%22 stroke-width=%222%22><path d=%22M6 9l6 6 6-6%22/></svg>');background-repeat:no-repeat;background-position:right 6px center;" onchange="onSkuTemplateChange(this.value)">
+                  <label class="maoz-sub-label">销售属性 / 规格定义</label>
+                  <select id="skuTemplateSelect" class="maoz-select-sm" onchange="onSkuTemplateChange(this.value)">
                     <option value="">已用SKU模板</option>
                   </select>
                 </div>
                 <div id="skuAttrList"></div>
-
               </div>
 
               <!-- SKU列表 -->
-              <div class="form-group">
-                <label class="form-label">SKU列表</label>
+              <div class="maoz-sub-section">
+                <label class="maoz-sub-label">变体列表</label>
                 <div id="skuTableWrap">
                   <div style="text-align:center;color:var(--text-tertiary);padding:16px 0;font-size:13px;">添加销售属性后自动生成SKU组合</div>
                 </div>
               </div>
 
-              </div>
-            </div>
-
-            <!-- 产品图片 -->
-            <div class="edit-panel" data-panel="images" id="section-images">
-              <div class="edit-panel-box">
-
-                <!-- 产品图片标题 -->
-                <div class="sku-image-title">产品图片<span class="required-mark">*</span></div>
-
-                <!-- SKU图片标题栏 -->
+              <!-- SKU图片 -->
+              <div class="maoz-sub-section">
                 <div class="sku-image-header">
                   <div>
                     SKU图片
@@ -961,14 +1011,9 @@ async function editProduct(id, opts = {}) {
                     <label class="control-checkbox"><input type="checkbox" id="showImageSize" checked onchange="refreshAllSkuImageCells()"> 显示图片尺寸</label>
                   </div>
                 </div>
-
-                <!-- 规则提示 -->
                 <div class="sku-image-rules">
-                  每个SKU图片 <span class="rule-highlight">最少1张，最多30张</span>，其中<span class="rule-highlight">第一张为主图</span>。格式：jpeg、jpg、png。图片比例建议为3:4，尺寸需从 200px*200px到4320px*7680px。大小不超过10MB。背景：白色或浅色。
-                  <a href="#" class="rule-link" onclick="return false;">了解更多规则</a>
+                  每个SKU图片 <span class="rule-highlight">最少1张，最多30张</span>，其中<span class="rule-highlight">第一张为主图</span>。格式：jpeg、jpg、png。图片建议为3:4比例，大小不超过10MB。
                 </div>
-
-                <!-- SKU图片表格 -->
                 <div class="sku-image-table-wrap">
                   <table class="sku-image-table" id="skuImageTable">
                     <thead>
@@ -984,233 +1029,136 @@ async function editProduct(id, opts = {}) {
                     </tbody>
                   </table>
                 </div>
+              </div>
 
-                <!-- 颜色样本 -->
-                <div class="color-sample-section">
-                  <div class="color-sample-header">
-                    <div class="color-sample-title">颜色样本</div>
-                    <div class="color-sample-actions">
-                      <button class="cs-btn cs-btn-translate" type="button">
-                        <i data-lucide="languages" style="width:14px;height:14px;"></i>
-                        图片翻译
-                      </button>
-                      <button class="cs-btn cs-btn-edit" type="button">
-                        <i data-lucide="image-plus" style="width:14px;height:14px;"></i>
-                        图片编辑
-                      </button>
-                      <button class="cs-btn cs-btn-batch" type="button">
-                        <i data-lucide="upload-cloud" style="width:14px;height:14px;"></i>
-                        批量传图
-                      </button>
-                      <button class="cs-btn cs-btn-auto" type="button">
-                        一键自动填充
-                      </button>
-                      <button class="cs-btn cs-btn-apply" type="button">
-                        应用至SKU主图
-                      </button>
-                      <button class="cs-btn cs-btn-batch-del" type="button">
-                        批量删除
-                      </button>
-                      <button class="cs-btn cs-btn-export" type="button">
-                        <i data-lucide="download" style="width:14px;height:14px;"></i>
-                        导出图片
-                      </button>
-                    </div>
-                  </div>
-
-                  <div class="color-sample-controls">
-                    <label class="control-checkbox">
-                      <input type="checkbox"> 全选
-                    </label>
-                    <label class="control-checkbox">
-                      <input type="checkbox" checked> 显示大图预览
-                    </label>
-                  </div>
-
-                  <div class="color-sample-warnings">
-                    <p><span class="warning-num">1.</span>若产品类目支持上传颜色样本，上传后会自动发布到Ozon后台，若不支持，颜色样本不会发布至Ozon后台</p>
-                    <p><span class="warning-num">2.</span>可使用商品图片展示商品颜色 —————— 例如：衣服上的图案、油漆或口红的样子等。这样，买家将在切换器中看见的不显示标准圆形按钮，而是商品小图片。</p>
-                    <p class="warning-format">图片大小不超过10MB，支持JPG、JPEG、PNG格式，大小200*200 - 4320*7680</p>
-                  </div>
-
-                  <div class="color-sample-grid" id="colorSampleGrid">
-                    <!-- 动态生成：由 renderColorSamples() 根据 SKU 颜色属性渲染 -->
+              <!-- 颜色样本 -->
+              <div class="maoz-sub-section">
+                <div class="color-sample-header">
+                  <div class="color-sample-title">颜色样本</div>
+                  <div class="color-sample-actions">
+                    <button class="cs-btn cs-btn-translate" type="button"><i data-lucide="languages" style="width:14px;height:14px;"></i> 图片翻译</button>
+                    <button class="cs-btn cs-btn-edit" type="button"><i data-lucide="image-plus" style="width:14px;height:14px;"></i> 图片编辑</button>
+                    <button class="cs-btn cs-btn-batch" type="button"><i data-lucide="upload-cloud" style="width:14px;height:14px;"></i> 批量传图</button>
                   </div>
                 </div>
-
+                <div class="color-sample-grid" id="colorSampleGrid"></div>
               </div>
-            </div>
 
-            <!-- 产品视频 -->
-            <div class="edit-panel" data-panel="video" id="section-video">
-              <div class="edit-panel-box">
+              <!-- 产品视频 -->
+              <div class="maoz-sub-section">
                 <div class="sku-image-title">产品视频</div>
-                <div class="product-video-info-box">
-
-                  <!-- 视频规则说明 -->
-                  <div class="video-tips">
-                    <li class="video-tips-item">因视频文件会占用大量服务器资源，<span class="color-light-red">请视频上传7天内完成产品发布，过期将会被清除；</span></li>
-                    <li class="video-tips-item">格式格式:MP4，MOV；视频封面最多可上传1条；视频大小不能超过20MB。视频封面建议无边框与页边，且视频时长小于30秒</li>
-                    <li class="video-tips-item">产品描述视频最多可上传5条，大小不能超过200MB；</li>
-                  </div>
-
-                  <div class="vide-box">
-                    <!-- 封面视频 -->
-                    <div class="cover-video-box">
-                      <div class="upload-video-box">
-                        <div class="upload-video-box__header">
-                          <div class="cover-label">封面视频 <span class="info-icon" title="视频封面建议无边框与页边，时长小于30秒">&#9432;</span>：</div>
-                          <div class="generate-video-box">
-                            <button class="video-action-btn" title="视频翻译" onclick="videoTranslate()">
-                              <i data-lucide="languages" style="width:14px;height:14px;"></i>视频翻译
-                            </button>
-                            <button class="video-action-btn btn-new" title="AI图生视频" onclick="aiGenerateVideo()">
-                              <i data-lucide="sparkles" style="width:14px;height:14px;"></i>AI图生视频<span class="new-badge">NEW</span>
-                            </button>
-                            <button class="video-action-btn" title="剪辑视频" onclick="editVideo()" disabled>
-                              <i data-lucide="scissors" style="width:14px;height:14px;"></i>剪辑视频
-                            </button>
-                            <button class="video-action-btn" title="一键生成" onclick="oneClickGenerateVideo()">
-                              <i data-lucide="wand-2" style="width:14px;height:14px;"></i>一键生成
-                            </button>
-                            <button class="video-action-btn" title="制作视频" onclick="makeVideo()">
-                              <i data-lucide="clapperboard" style="width:14px;height:14px;"></i>制作视频
-                            </button>
-                          </div>
+                <div class="vide-box">
+                  <div class="cover-video-box">
+                    <div class="upload-video-box__header">
+                      <div class="cover-label">封面视频：</div>
+                    </div>
+                    <div class="upload-video-container">
+                      <div class="upload-video-left">
+                        <input type="hidden" id="editCoverVideoUrl" value="${escapeAttr(product.coverVideoUrl || '')}">
+                        <div class="video-wrap add-video-box ${product.coverVideoUrl ? 'has-video' : ''}" id="coverVideoWrap" onclick="document.getElementById('coverVideoFile').click()">
+                          ${product.coverVideoUrl
+                            ? `<video src="${escapeAttr(product.coverVideoUrl)}" muted></video><button class="video-delete-btn" onclick="event.stopPropagation();clearCoverVideo(event)">&times;</button>`
+                            : `<i data-lucide="plus" style="width:24px;height:24px;color:#bbb;"></i>`}
                         </div>
+                      </div>
+                      <div class="upload-video-right"></div>
+                    </div>
+                    <div class="hidden-video-upload">
+                      <input class="jx-upload__input" id="coverVideoFile" name="video" accept=".mp4,.mov" type="file" style="display:none;" onchange="handleCoverVideoUpload(this)">
+                    </div>
+                  </div>
+                  <div class="video-divider"></div>
+                  <div class="desc-video-box">
+                    <div class="desc-video-label">产品描述视频：</div>
+                    <div class="video-list" id="descVideoList">
+                      <div class="upload-video-box">
                         <div class="upload-video-container">
                           <div class="upload-video-left">
-                            <input type="hidden" id="editCoverVideoUrl" value="${escapeAttr(product.coverVideoUrl || '')}">
-                            <div class="video-wrap add-video-box ${product.coverVideoUrl ? 'has-video' : ''}" id="coverVideoWrap" onclick="document.getElementById('coverVideoFile').click()">
-                              ${product.coverVideoUrl
-                                ? `<video src="${escapeAttr(product.coverVideoUrl)}" muted></video><button class="video-delete-btn" onclick="event.stopPropagation();clearCoverVideo(event)">&times;</button>`
-                                : `<i data-lucide="plus" style="width:24px;height:24px;color:#bbb;"></i>`}
+                            <div class="video-wrap add-video-box" onclick="document.getElementById('descVideoFile').click()">
+                              <i data-lucide="plus" style="width:24px;height:24px;color:#bbb;"></i>
                             </div>
                           </div>
-                          <div class="upload-video-right"></div>
-                        </div>
-                        <div class="upload-video-container-footer"></div>
-                      </div>
-                      <div class="hidden-video-upload">
-                        <input class="jx-upload__input" id="coverVideoFile" name="video" accept=".mp4,.mov" type="file" style="display:none;" onchange="handleCoverVideoUpload(this)">
-                      </div>
-                    </div>
-
-                    <!-- 分隔线 -->
-                    <div class="video-divider"></div>
-
-                    <!-- 产品描述视频 -->
-                    <div class="desc-video-box">
-                      <div class="desc-video-label">产品描述视频 <span class="info-icon" title="最多5条">&#9432;</span>：</div>
-                      <div class="video-list" id="descVideoList">
-                        <div class="upload-video-box">
-                          <div class="upload-video-container">
-                            <div class="upload-video-left">
-                              <div class="video-wrap add-video-box" onclick="document.getElementById('descVideoFile').click()">
-                                <i data-lucide="plus" style="width:24px;height:24px;color:#bbb;"></i>
-                              </div>
-                            </div>
-                            <div class="upload-video-right" id="descVideoPreview">
-                              ${(product.videoList || []).map((url, i) => `
-                              <div class="desc-video-item" data-url="${url}">
-                                <video src="${url}" muted></video>
-                                <button class="video-delete-btn" onclick="removeDescVideo(this)">&times;</button>
-                              </div>`).join('')}
-                            </div>
+                          <div class="upload-video-right" id="descVideoPreview">
+                            ${(product.videoList || []).map((url, i) => `
+                            <div class="desc-video-item" data-url="${url}">
+                              <video src="${url}" muted></video>
+                              <button class="video-delete-btn" onclick="removeDescVideo(this)">&times;</button>
+                            </div>`).join('')}
                           </div>
-                          <div class="upload-video-container-footer"></div>
                         </div>
                       </div>
-                      <div class="hidden-video-upload">
-                        <input class="jx-upload__input" id="descVideoFile" name="video" accept=".mp4,.mov" type="file" style="display:none;" onchange="handleDescVideoUpload(this)">
-                      </div>
                     </div>
-                  </div>
-
-                </div>
-                <div class="video-list" id="videoList"></div>
-              </div>
-            </div>
-
-            <!-- 其他信息 -->
-            <div class="edit-panel" data-panel="other" id="section-other">
-              <div class="edit-panel-box">
-
-              <!-- 付费推广 -->
-              <div class="jx-form-item asterisk-left jx-form-item--label-top">
-                <div class="jx-form-item__label"><span>付费推广</span></div>
-                <div class="jx-form-item__content">
-                  <div>
-                    <label class="jx-checkbox jx-checkbox--small reviews-promo-operation pro-checkbox">
-                      <span class="jx-checkbox__input">
-                        <input class="jx-checkbox__original" type="checkbox" id="editPointsForReviews" ${product.pointsForReviews === 'enable' ? 'checked' : ''} true-value="enable" false-value="disable" onchange="this.value=this.checked?'enable':'disable'">
-                        <span class="jx-checkbox__inner"></span>
-                      </span>
-                      <span class="jx-checkbox__label">积分评价</span>
-                    </label>
-                    <div class="promo-operation-tips">
-                      <div class="promo-operation-tips-item">勾选后，商家可在 "Ozon 商家后台 — 商品 — 积分评价" 页面设置 "留评获分" 活动。买家提交此产品的评价后能获得积分，这一方式有助于提升店铺购买转化率，</div>
-                      <div class="promo-operation-tips-item"><span class="color-warning">积分产生的费用需要卖家承担。</span><a class="jx-link jx-link--primary" href="https://docs.ozon.ru/global/zh-hans/promotion/feedback/customer-reviews/points-for-reviews/start-reviews-for-points/?country=CN" target="_blank">查看官方说明</a></div>
-                      <div class="promo-operation-tips-item">提示：由于Ozon接口限制，若产品发布到Ozon商家后台时审核失败，积分评价会默认关闭。若要开启请前往Ozon商家后台编辑。</div>
+                    <div class="hidden-video-upload">
+                      <input class="jx-upload__input" id="descVideoFile" name="video" accept=".mp4,.mov" type="file" style="display:none;" onchange="handleDescVideoUpload(this)">
                     </div>
                   </div>
                 </div>
               </div>
-              </div>
             </div>
 
-            <!-- 货源链接 -->
-            <div class="edit-panel" data-panel="source" id="section-source">
-              <div class="edit-panel-box">
-              <!-- 货源链接（多条动态表单） -->
-              <form class="source-form" onsubmit="return false">
-              <div class="jx-form-item asterisk-left jx-form-item--label-top">
-                <div class="jx-form-item__label"><span>货源链接</span></div>
-                <div class="jx-form-item__content">
+            <!-- 4. 其它 -->
+            <div class="edit-panel maoz-panel active" data-panel="other" id="section-other">
+              <div class="maoz-section-header">
+                <h3 class="maoz-section-title">其它</h3>
+              </div>
+
+              <!-- 货源链接 -->
+              <div class="maoz-form-row">
+                <label class="maoz-form-label">货源链接：</label>
+                <div class="maoz-form-control">
                   <div class="source-link-info-box" id="sourceLinksList">
                     ${(product.sourceLinks || [{ remark: '', url: '' }]).map((sl, idx) => `
-                    <div class="jx-form-item asterisk-left jx-form-item--label-top pro-form-item source-link-row" sourceindex="${idx}" data-idx="${idx}">
-                      <div class="jx-form-item__content">
-                        <div class="pro-input-group source-input-group">
-                          <div class="jx-input jx-input--small pro-input source-remark-input">
-                            <div class="jx-input__wrapper">
-                              <input class="jx-input__inner" type="text" placeholder="备注" maxlength="30" value="${escapeAttr(sl.remark || '')}" data-idx="${idx}">
-                            </div>
-                          </div>
-                          <div class="jx-input jx-input--small pro-input source-url-input">
-                            <div class="jx-input__wrapper">
-                              <input class="jx-input__inner" type="text" placeholder="记录供货商链接，便于采购" value="${escapeAttr(sl.url || '')}" data-idx="${idx}">
-                            </div>
-                          </div>
-                        </div>
-                        <div class="jx-button-group pro-button-group source-link-actions">
-                          ${sl.url ? `<button type="button" class="jx-button jx-button--primary jx-button--small is-text pro-button" onclick="window.open('${sl.url}','_blank')">跳转</button>` : ''}
-                          ${sl.url ? `<button type="button" class="jx-button jx-button--primary jx-button--small is-text pro-button" onclick="navigator.clipboard.writeText('${sl.url}');Toast.show('已复制','success')">复制</button>` : ''}
-                          <button type="button" class="jx-button jx-button--primary jx-button--small is-text pro-button" onclick="addSourceLinkRow()">添加</button>
-                        </div>
-                        <button type="button" class="jx-button jx-button--primary jx-button--small is-text pro-button source-remove-btn" onclick="removeSourceLinkRow(${idx})" ${idx === 0 ? 'disabled' : ''}>删除</button>
-                      </div>
+                    <div class="source-link-row flex items-center gap-2 mb-2" sourceindex="${idx}" data-idx="${idx}">
+                      <input class="maoz-input w-28 source-remark-input" type="text" placeholder="备注" maxlength="30" value="${escapeAttr(sl.remark || '')}" data-idx="${idx}">
+                      <input class="maoz-input flex-1 source-url-input" type="text" placeholder="记录供货商链接，便于采购" value="${escapeAttr(sl.url || '')}" data-idx="${idx}">
+                      ${sl.url ? `<button type="button" class="maoz-btn-subtle" onclick="window.open('${sl.url}','_blank')">跳转</button>` : ''}
+                      ${sl.url ? `<button type="button" class="maoz-btn-subtle" onclick="navigator.clipboard.writeText('${sl.url}');Toast.show('已复制','success')">复制</button>` : ''}
+                      <button type="button" class="maoz-btn-subtle" onclick="addSourceLinkRow()">添加</button>
+                      <button type="button" class="maoz-btn-subtle text-red-500" onclick="removeSourceLinkRow(${idx})" ${idx === 0 ? 'disabled' : ''}>删除</button>
                     </div>
                     `).join('')}
                   </div>
                 </div>
               </div>
-              </form>
+
+              <!-- 付费推广 (积分评价) -->
+              <div class="maoz-form-row">
+                <label class="maoz-form-label">付费推广：</label>
+                <div class="maoz-form-control">
+                  <label class="maoz-checkbox-label">
+                    <input type="checkbox" id="editPointsForReviews" ${product.pointsForReviews === 'enable' ? 'checked' : ''} true-value="enable" false-value="disable" onchange="this.value=this.checked?'enable':'disable'">
+                    <span>积分评价（提升留评率与曝光）</span>
+                  </label>
+                  <div class="maoz-tips-group">
+                    <div>勾选后，商家可在 Ozon 商家后台设置“留评获分”活动，买家评价后能获得积分，有助于提升购买转化率。</div>
+                  </div>
+                </div>
               </div>
             </div>
 
+          </div>
+
+          <!-- 右侧快捷锚点导航 -->
+          <div class="maoz-anchor-wrapper">
+            <ul class="scroll-menu-nav maoz-anchor-nav" id="editAnchorMenu">
+              <li class="scroll-menu-nav__item is-active" data-section="basic" onclick="scrollToSection('basic')"><span>主要信息</span></li>
+              <li class="scroll-menu-nav__item" data-section="attributes" onclick="scrollToSection('attributes')"><span>产品属性</span></li>
+              <li class="scroll-menu-nav__item" data-section="variants" onclick="scrollToSection('variants')"><span>变体设置</span></li>
+              <li class="scroll-menu-nav__item" data-section="other" onclick="scrollToSection('other')"><span>其它</span></li>
+            </ul>
           </div>
         </div>
       </div>
     `,
     footer: [
-      { text: '取消', class: 'btn-ghost' },
-      { text: '一键翻译', class: 'btn-secondary', onClick: () => oneClickTranslate(product) },
+      { text: '一键生成标题、#主题标签、描述等信息', class: 'btn-ghost-purple maoz-btn-footer-ai', align: 'left', html: '<i data-lucide="sparkles" style="width:14px;height:14px;"></i> 一键生成标题、#主题标签、描述等信息', onClick: () => aiGenerateField('title') },
+      { text: 'AI套图生成', class: 'btn-ghost-purple maoz-btn-footer-ai', align: 'left', html: '<i data-lucide="image" style="width:14px;height:14px;"></i> AI套图生成', onClick: () => Toast.show('AI套图服务就绪', 'info') },
+      { text: '取消并关闭', class: 'btn-ghost', align: 'right' },
       ...(opts.editorMode === 'online'
-        ? [{ text: '更新到 Ozon', class: 'btn-primary', onClick: () => saveOnlineEditorProduct(product, id) }]
+        ? [{ text: '更新到 Ozon', class: 'btn-primary-purple', align: 'right', onClick: () => saveOnlineEditorProduct(product, id) }]
         : [
-            { text: '保存并发布', class: 'btn-primary', onClick: () => saveAndPublish(product, id) },
-            { text: '保存修改', class: 'btn-ghost', onClick: () => saveProductData(product) },
+            { text: '保存修改', class: 'btn-secondary', align: 'right', onClick: () => saveProductData(product) },
+            { text: '上架至OZON', class: 'btn-primary-purple', align: 'right', onClick: () => saveAndPublish(product, id) },
           ]),
     ],
     onOpen: () => {
@@ -1228,12 +1176,13 @@ async function editProduct(id, opts = {}) {
           console.warn('自动填充表单失败:', e);
         }
       }
-      // 立即渲染三个固定字段（简介/JSON富内容/型号名称），不等待类目属性加载
-      // 传入 null 使用默认元数据，确保字段始终可见；类目加载后会用真实数据覆盖
+      // 立即渲染固定字段（简介/JSON富内容/型号名称/主题标签/店铺选择），不等待类目属性加载
       try {
         renderAnnotationAttr(null);
         renderRichContentAttr(null);
         renderModelAttr(null);
+        populateStoreSelect(product);
+        initMaozTags(product);
       } catch (e) {
         console.warn('固定字段渲染失败:', e);
       }
@@ -1275,6 +1224,141 @@ async function editProduct(id, opts = {}) {
 }
 
 /**
+ * 动态加载已授权/绑定店铺列表，填充到「上架店铺」下拉框
+ */
+async function populateStoreSelect(product) {
+  const select = document.getElementById('editStore');
+  if (!select) return;
+  try {
+    let stores = window._cachedStores || [];
+    if (!stores.length) {
+      const res = await Api.getStores();
+      if (res && res.code === 200 && res.data) {
+        stores = res.data.list || [];
+        window._cachedStores = stores;
+      }
+    }
+    const activeStores = stores.filter(s => s.authStatus === 'active');
+    const storeOptions = activeStores.length ? activeStores : stores;
+    if (storeOptions.length === 0) {
+      select.innerHTML = '<option value="">暂无可用店铺，请前往店铺管理添加</option>';
+      return;
+    }
+
+    const currentStore = String(product.store || product.storeId || '').trim();
+    let hasMatched = false;
+
+    select.innerHTML = storeOptions.map(s => {
+      const sid = String(s.store_id || s.storeId || s.id || '');
+      const alias = s.alias || sid;
+      const isSelected = Boolean(currentStore && (sid === currentStore || alias === currentStore || currentStore.includes(alias)));
+      if (isSelected) hasMatched = true;
+      return `<option value="${escapeAttr(sid)}" ${isSelected ? 'selected' : ''}>${escapeHtml(alias)} (${escapeHtml(sid)})</option>`;
+    }).join('');
+
+    if (!hasMatched && storeOptions[0]) {
+      const first = storeOptions[0];
+      const sid = String(first.store_id || first.storeId || first.id || '');
+      select.value = sid;
+      product.store = first.alias || sid;
+      product.storeId = sid;
+    }
+
+    select.onchange = function() {
+      const chosen = storeOptions.find(s => String(s.store_id || s.storeId || s.id) === select.value);
+      if (chosen) {
+        product.store = chosen.alias || select.value;
+        product.storeId = chosen.store_id || chosen.storeId || chosen.id;
+      }
+    };
+  } catch (e) {
+    console.warn('[populateStoreSelect] 失败:', e);
+  }
+}
+
+/**
+ * 主题标签解析与管理（毛子ERP同款 Tag Chips）
+ */
+function getProductTags(product) {
+  let list = [];
+  if (Array.isArray(product.hashtags) && product.hashtags.length > 0) {
+    list = product.hashtags;
+  } else if (Array.isArray(product.tags) && product.tags.length > 0) {
+    list = product.tags;
+  } else if (typeof product.hashtags === 'string' && product.hashtags.trim()) {
+    list = product.hashtags.split(/[\s,，]+/);
+  } else if (typeof product.tags === 'string' && product.tags.trim()) {
+    list = product.tags.split(/[\s,，]+/);
+  } else if (Array.isArray(product.attributes)) {
+    const attr23171 = product.attributes.find(a => String(a.id || a.attrId) === '23171');
+    if (attr23171 && attr23171.value) {
+      list = String(attr23171.value).split(/[\s,，]+/);
+    }
+  }
+  return list.map(t => String(t).trim()).filter(Boolean);
+}
+
+function renderMaozTags() {
+  const container = document.getElementById('maozTagsContainer');
+  if (!container) return;
+  const tags = window._currentTags || [];
+  let html = tags.map((t, idx) => {
+    const clean = String(t).replace(/^#/, '');
+    return `<span class="maoz-tag-chip">
+      <span class="maoz-tag-text">#${escapeHtml(clean)}</span>
+      <span class="maoz-tag-remove" onclick="removeMaozTag(${idx})" title="删除标签">&times;</span>
+    </span>`;
+  }).join('');
+
+  html += `<button type="button" class="maoz-tag-add-btn" id="maozAddTagBtn" onclick="showMaozTagInput()">+ 添加标签</button>`;
+  container.innerHTML = html;
+}
+
+function showMaozTagInput() {
+  const btn = document.getElementById('maozAddTagBtn');
+  if (!btn) return;
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'maoz-tag-input-inline';
+  input.placeholder = '输入标签后回车';
+  btn.replaceWith(input);
+  input.focus();
+
+  let committed = false;
+  const commit = () => {
+    if (committed) return;
+    committed = true;
+    const val = input.value.trim().replace(/^#/, '').replace(/\s+/g, '_');
+    if (val && !window._currentTags.includes(val)) {
+      window._currentTags.push(val);
+    }
+    renderMaozTags();
+  };
+
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      commit();
+    } else if (e.key === 'Escape') {
+      committed = true;
+      renderMaozTags();
+    }
+  });
+  input.addEventListener('blur', commit);
+}
+
+function removeMaozTag(idx) {
+  if (!window._currentTags) return;
+  window._currentTags.splice(idx, 1);
+  renderMaozTags();
+}
+
+function initMaozTags(product) {
+  window._currentTags = getProductTags(product);
+  renderMaozTags();
+}
+
+/**
  * 捕获当前编辑表单的快照，用于 dirty 检测
  * 在 Modal.show 之前调用一次（初始值），在 beforeClose 时再调用一次进行对比
  */
@@ -1294,6 +1378,10 @@ function _captureEditFormSnapshot(product) {
   };
   return JSON.stringify({
     title: get('editTitle'),
+    store: get('editStore'),
+    barcode: get('editBarcode'),
+    brand: get('editBrand'),
+    tags: JSON.stringify(window._currentTags || []),
     desc: document.querySelector('#annotationAttr .attr-field')?.value || '',
     mergeCode: document.querySelector('#modelAttr .attr-field')?.value || '',
     vat: getVatValue ? getVatValue() : null,
@@ -1477,10 +1565,14 @@ function removeSourceLinkRow(idx) {
 
 /** 滚动到指定区块 */
 function scrollToSection(section) {
-  const el = document.getElementById('section-' + section);
+  let targetId = 'section-' + section;
+  if (section === 'category') targetId = 'section-attributes';
+  if (section === 'images' || section === 'video') targetId = 'section-variants';
+  if (section === 'source') targetId = 'section-other';
+  const el = document.getElementById(targetId) || document.getElementById('section-' + section);
   const content = document.getElementById('editContent');
   if (el && content) {
-    content.scrollTo({ top: el.offsetTop - 8, behavior: 'smooth' });
+    content.scrollTo({ top: el.offsetTop - 12, behavior: 'smooth' });
   }
 }
 
@@ -1494,7 +1586,7 @@ function updateActiveAnchor() {
   let activeSection = 'basic';
 
   document.querySelectorAll('.edit-panel[data-panel]').forEach(panel => {
-    if (panel.offsetTop - 20 <= scrollTop) {
+    if (panel.offsetTop - 50 <= scrollTop) {
       activeSection = panel.dataset.panel;
     }
   });
@@ -4333,6 +4425,22 @@ function makeVideo() {
  */
 function collectEditFormToProduct(product, opts = {}) {
   product.title = document.getElementById('editTitle')?.value || product.title;
+  // 店铺与品牌
+  const storeSel = document.getElementById('editStore');
+  if (storeSel && storeSel.value) {
+    const selectedOpt = storeSel.options[storeSel.selectedIndex];
+    product.storeId = storeSel.value;
+    product.store = selectedOpt ? selectedOpt.text.split(' (')[0] : storeSel.value;
+  }
+  const brandVal = document.getElementById('editBrand')?.value?.trim();
+  if (brandVal !== undefined && brandVal !== null) {
+    product.brand = brandVal || '无品牌';
+  }
+  // 条形码
+  const barcodeVal = document.getElementById('editBarcode')?.value?.trim();
+  if (barcodeVal !== undefined && barcodeVal !== null) {
+    product.barcode = barcodeVal;
+  }
   // 描述和合并编号字段已移除，值从"简介"和"型号名称"类目属性字段获取
   product.description = document.querySelector('#annotationAttr .attr-field')?.value || '';
   product.mergeCode = document.querySelector('#modelAttr .attr-field')?.value || '';
@@ -4400,6 +4508,21 @@ function collectEditFormToProduct(product, opts = {}) {
     ? product.attributes.filter(attr => getOzonVideoAttrKind(attr)) : [];
   product.attributes = collectCategoryAttributes();
   syncProductVideoAttributes(product, existingVideoAttrs);
+
+  // 保存主题标签到 product.tags / product.hashtags 及属性 23171
+  if (window._currentTags && Array.isArray(window._currentTags)) {
+    product.tags = [...window._currentTags];
+    product.hashtags = [...window._currentTags];
+    const tagText = window._currentTags.map(t => '#' + String(t).replace(/^#/, '')).join(' ');
+    if (Array.isArray(product.attributes)) {
+      const idx = product.attributes.findIndex(a => String(a.id || a.attrId) === '23171');
+      if (idx >= 0) {
+        product.attributes[idx].value = tagText;
+      } else if (tagText) {
+        product.attributes.push({ id: 23171, name: 'Хештеги', value: tagText });
+      }
+    }
+  }
   console.log('[collectEditFormToProduct] 收集到类目属性:', product.attributes.length, '条',
     product.attributes.map(a => ({ id: a.id, name: a.name, value: a.value, dictId: a.dictionary_value_id, dictIds: a.dictionary_value_ids })));
 
@@ -6661,17 +6784,20 @@ async function renderCategoryAttributes(attributes, options = {}) {
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px 16px;">`;
 
     attrs.forEach(attr => {
-      const requiredMark = attr.required ? '<span class="required">*</span>' : '';
-      const label = attr.name;
-      const descTip = attr.description ? `<span class="label-tooltip" title="${attr.description.replace(/"/g, '&quot;')}">?</span>` : '';
-      const requiredClass = attr.required ? 'attr-required' : '';
+      const isRequired = attr.required;
+      const rawName = attr.name || '';
+      const cleanLabel = rawName.replace(/（[^）]*）|\([^)]*\)/g, '').trim() || rawName;
+      const isMulti = attr.is_collection ? '<span class="maoz-tag-muted">(可多选)</span>' : '';
+      const descTip = attr.description ? `<span class="maoz-info-tip" title="${attr.description.replace(/"/g, '&quot;')}">ⓘ</span>` : '';
+      const requiredClass = isRequired ? 'attr-required' : '';
+      const headerHtml = `<div class="maoz-attr-header">${isRequired ? '<span class="maoz-required">*</span>' : ''}<span>${escapeHtml(cleanLabel)}</span> ${isMulti} ${descTip}</div>`;
 
       // 品牌（Бренд）等大字典属性：使用搜索输入框，不走全量下拉加载
       const isBrandAttr = attr.id === 85 || (attr.name && (attr.name.includes('品牌') || attr.name.includes('Бренд')));
 
       if (isBrandAttr && attr.dictionary_id && attr.dictionary_id > 0) {
         h += `<div class="attr-item ${requiredClass} brand-attr-item">
-          <span class="brand-attr-label">${label} ${requiredMark} ${descTip}</span>
+          ${headerHtml}
           <div class="brand-input-row">
             <input type="text" class="form-input attr-field attr-search-field" data-attr-id="${attr.id}" data-attr-name="${attr.name}" data-dictionary-id="${attr.dictionary_id}" data-desc-cat-id="${window._selectedCategory?.description_category_id}" data-type-id="${window._selectedCategory?.type_id}" data-required="${attr.required ? '1' : '0'}" data-value-id="" data-submit-value="Нет бренда" value="无品牌（Нет бренда）" placeholder="点击选择品牌..." onfocus="showBrandDropdown(this)" oninput="searchAttrValues(this)" autocomplete="off">
           </div>
@@ -6681,14 +6807,14 @@ async function renderCategoryAttributes(attributes, options = {}) {
         if (attr.is_collection) {
           // 多选字典属性：显示已选标签 + "选择"按钮，点击弹窗选择
           h += `<div class="attr-item ${requiredClass}" style="display:flex;flex-direction:column;align-items:flex-start;">
-            <span style="font-size:12px;color:var(--text-secondary);text-align:left;width:100%;">${label} ${requiredMark} <span style="font-size:10px;color:var(--text-tertiary);">（可多选）</span> ${descTip}</span>
+            ${headerHtml}
             <div class="form-input attr-field multi-select-display" data-attr-id="${attr.id}" data-attr-name="${attr.name}" data-dictionary-id="${attr.dictionary_id}" data-desc-cat-id="${window._selectedCategory?.description_category_id}" data-type-id="${window._selectedCategory?.type_id}" data-required="${attr.required ? '1' : '0'}" data-is-collection="1" data-value-ids="" onclick="openMultiSelectModal(${attr.id})" style="width:100%;margin-top:4px;padding:6px 10px;border-radius:6px;border:1px solid var(--border-color);background:var(--bg-card);color:var(--text-primary);font-size:13px;min-height:34px;cursor:pointer;display:flex;flex-wrap:wrap;gap:4px;align-items:center;" onmouseenter="this.style.borderColor='var(--color-primary)'" onmouseleave="this.style.borderColor='var(--border-color)'">
               <span class="multi-select-placeholder" style="color:var(--text-tertiary);font-size:12px;">点击选择...</span>
             </div>
           </div>`;
         } else {
           h += `<div class="attr-item ${requiredClass}" style="display:flex;flex-direction:column;align-items:flex-start;">
-            <span style="font-size:12px;color:var(--text-secondary);text-align:left;width:100%;">${label} ${requiredMark} ${descTip}</span>
+            ${headerHtml}
             <select class="form-input attr-field" data-attr-id="${attr.id}" data-attr-name="${attr.name}" data-dictionary-id="${attr.dictionary_id}" data-desc-cat-id="${window._selectedCategory?.description_category_id}" data-type-id="${window._selectedCategory?.type_id}" data-required="${attr.required ? '1' : '0'}" onclick="loadAttrOptions(this)" style="width:100%;margin-top:4px;padding:6px 10px;border-radius:6px;border:1px solid var(--border-color);background:var(--bg-primary);color:var(--text-primary);font-size:13px;">
               <option value="">加载中...</option>
             </select>
@@ -6697,7 +6823,7 @@ async function renderCategoryAttributes(attributes, options = {}) {
       } else if (attr.type === 'boolean') {
         // Boolean 类型：无 dictionary_id，渲染 Yes/No 下拉
         h += `<div class="attr-item ${requiredClass}" style="display:flex;flex-direction:column;align-items:flex-start;">
-          <span style="font-size:12px;color:var(--text-secondary);text-align:left;width:100%;">${label} ${requiredMark} ${descTip}</span>
+          ${headerHtml}
           <select class="form-input attr-field" data-attr-id="${attr.id}" data-attr-name="${attr.name}" data-attr-type="boolean" data-required="${attr.required ? '1' : '0'}" style="width:100%;margin-top:4px;padding:6px 10px;border-radius:6px;border:1px solid var(--border-color);background:var(--bg-primary);color:var(--text-primary);font-size:13px;">
             <option value="">请选择</option>
             <option value="true">是 (Да)</option>
@@ -6706,22 +6832,22 @@ async function renderCategoryAttributes(attributes, options = {}) {
         </div>`;
       } else if (attr.type === 'number') {
         h += `<div class="attr-item ${requiredClass}" style="display:flex;flex-direction:column;align-items:flex-start;">
-          <span style="font-size:12px;color:var(--text-secondary);text-align:left;width:100%;">${label} ${requiredMark} ${descTip}</span>
+          ${headerHtml}
           <input type="number" class="form-input attr-field" data-attr-id="${attr.id}" data-attr-name="${attr.name}" data-required="${attr.required ? '1' : '0'}" placeholder="${attr.ozon_type || ''}" style="width:100%;margin-top:4px;" oninput="validateAttrField(this)">
         </div>`;
       } else if (attr.type === 'textarea') {
         h += `<div class="attr-item ${requiredClass}" style="grid-column:span 2;display:flex;flex-direction:column;align-items:flex-start;">
-          <span style="font-size:12px;color:var(--text-secondary);text-align:left;width:100%;">${label} ${requiredMark} ${descTip}</span>
+          ${headerHtml}
           <textarea class="form-input attr-field" data-attr-id="${attr.id}" data-attr-name="${attr.name}" data-required="${attr.required ? '1' : '0'}" placeholder="${attr.ozon_type || ''}" rows="2" style="width:100%;margin-top:4px;resize:vertical;" oninput="validateAttrField(this)"></textarea>
         </div>`;
       } else if (attr.type === 'url') {
         h += `<div class="attr-item ${requiredClass}" style="display:flex;flex-direction:column;align-items:flex-start;">
-          <span style="font-size:12px;color:var(--text-secondary);text-align:left;width:100%;">${label} ${requiredMark} ${descTip}</span>
+          ${headerHtml}
           <input type="url" class="form-input attr-field" data-attr-id="${attr.id}" data-attr-name="${attr.name}" data-required="${attr.required ? '1' : '0'}" placeholder="https://" style="width:100%;margin-top:4px;" oninput="validateAttrField(this)">
         </div>`;
       } else {
         h += `<div class="attr-item ${requiredClass}" style="display:flex;flex-direction:column;align-items:flex-start;">
-          <span style="font-size:12px;color:var(--text-secondary);text-align:left;width:100%;">${label} ${requiredMark} ${descTip}</span>
+          ${headerHtml}
           <input type="text" class="form-input attr-field" data-attr-id="${attr.id}" data-attr-name="${attr.name}" data-required="${attr.required ? '1' : '0'}" placeholder="${attr.ozon_type || ''}" style="width:100%;margin-top:4px;" oninput="validateAttrField(this)">
         </div>`;
       }
@@ -6916,12 +7042,17 @@ function buildRichContentField(container, attr) {
   const requiredClass = finalAttr.required ? 'attr-required' : '';
 
   container.innerHTML = `
-    <div class="attr-item ${requiredClass}" style="display:flex;flex-direction:column;align-items:flex-start;position:relative;">
-      <div class="rich-workspace">
-        <div class="rich-workspace-head">
-          <div class="rich-workspace-title"><span>${escapeHtml(finalAttr.name)}</span>${requiredMark}${descTip}</div>
-          <span id="richPreviewStatus" class="rich-status">空内容</span>
-        </div>
+    <div class="maoz-form-row attr-item ${requiredClass}">
+      <label class="maoz-form-label">${finalAttr.required ? '<span class="maoz-required">*</span>' : ''}JSON富内容：</label>
+      <div class="maoz-form-control">
+        <div class="rich-workspace">
+          <div class="rich-workspace-head">
+            <div class="rich-workspace-title">
+              <span>富内容工作台</span>
+              ${finalAttr.description ? `<span class="maoz-info-tip" title="${finalAttr.description.replace(/"/g, '&quot;')}">ⓘ</span>` : ''}
+            </div>
+            <span id="richPreviewStatus" class="rich-status">空内容</span>
+          </div>
         <div class="rich-toolbar">
           <div class="rich-toolbar-group">
             <button type="button" class="rich-primary" onclick="openRichEditorModal()">可视化编辑</button>
@@ -7500,41 +7631,22 @@ function buildModelNameField(container, attr) {
   let defaultVal = savedVal || (window._editingProduct?.mergeCode || '');
   if (!defaultVal) defaultVal = generateMergeCode();
 
-  const requiredMark = finalAttr.required ? '<span class="required">*</span>' : '';
-  const descTip = finalAttr.description ? `<span class="label-tooltip" title="${finalAttr.description.replace(/"/g, '&quot;')}">?</span>` : '';
-  const requiredClass = finalAttr.required ? 'attr-required' : '';
-
   container.innerHTML = `
-    <div class="attr-item ${requiredClass}" style="display:flex;flex-direction:column;align-items:flex-start;">
-      <span style="font-size:12px;color:var(--text-secondary);text-align:left;width:100%;">${escapeHtml(finalAttr.name)} ${requiredMark} ${descTip}</span>
-      <input type="text" class="form-input attr-field" data-attr-id="${finalAttr.id}" data-attr-name="${escapeAttr(finalAttr.name)}" data-required="${finalAttr.required ? '1' : '0'}" placeholder="String" style="width:100%;margin-top:4px;" oninput="validateAttrField(this)" value="${escapeAttr(defaultVal)}">
+    <div class="maoz-form-row attr-item attr-required" style="align-items:center;">
+      <label class="maoz-form-label"><span class="maoz-required">*</span>型号名称：</label>
+      <div class="maoz-form-control">
+        <div class="maoz-input-wrapper">
+          <input type="text" class="maoz-input attr-field" data-attr-id="${finalAttr.id}" data-attr-name="${escapeAttr(finalAttr.name)}" data-required="1" placeholder="为了合并为一张商品卡" oninput="validateAttrField(this)" value="${escapeAttr(defaultVal)}">
+          <span class="maoz-input-suffix">
+            <span class="maoz-info-tip" title="在该字段中填写要合并的产品的任何相同值。如果产品具有相同的类型和品牌，将自动合并为一张商品卡。">ⓘ</span>
+          </span>
+        </div>
+      </div>
     </div>`;
 }
 
 function updateModelNameMeta(container, attr) {
-  const finalAttr = (attr && attr.id) ? attr : MODEL_ATTR_DEFAULT;
-  const wrapper = container.querySelector('.attr-item');
-  if (!wrapper) return buildModelNameField(container, attr);
-
-  const field = wrapper.querySelector('.attr-field');
-  if (!field) return;
-
-  // 若当前值为空且需要自动生成（首次构建时生成了但后续被清空），重新生成
-  if (!field.value) field.value = generateMergeCode();
-
-  field.dataset.attrId = String(finalAttr.id);
-  field.dataset.attrName = finalAttr.name;
-  field.dataset.required = finalAttr.required ? '1' : '0';
-
-  const labelSpan = wrapper.querySelector('span');
-  if (labelSpan) {
-    const requiredMark = finalAttr.required ? '<span class="required">*</span>' : '';
-    const descTip = finalAttr.description ? '<span class="label-tooltip" title="' + finalAttr.description.replace(/"/g, '&quot;') + '">?</span>' : '';
-    labelSpan.innerHTML = escapeHtml(finalAttr.name) + ' ' + requiredMark + ' ' + descTip;
-  }
-
-  if (finalAttr.required) wrapper.classList.add('attr-required');
-  else wrapper.classList.remove('attr-required');
+  buildModelNameField(container, attr);
 }
 
 /**
@@ -7574,38 +7686,20 @@ function buildAnnotationField(container, attr) {
   const savedVal = (attr && attr.value) ? attr.value : '';
   let defaultVal = savedVal || (window._editingProduct?.description || '');
 
-  const requiredMark = finalAttr.required ? '<span class="required">*</span>' : '';
-  const descTip = finalAttr.description ? `<span class="label-tooltip" title="${finalAttr.description.replace(/"/g, '&quot;')}">?</span>` : '';
-  const requiredClass = finalAttr.required ? 'attr-required' : '';
-
   container.innerHTML = `
-    <div class="attr-item ${requiredClass}" style="display:flex;flex-direction:column;align-items:flex-start;">
-      <span style="font-size:12px;color:var(--text-secondary);text-align:left;width:100%;">${escapeHtml(finalAttr.name)} ${requiredMark} ${descTip}</span>
-      <textarea class="form-input attr-field" data-attr-id="${finalAttr.id}" data-attr-name="${escapeAttr(finalAttr.name)}" data-required="${finalAttr.required ? '1' : '0'}" placeholder="请输入商品描述..." rows="6" style="width:100%;margin-top:4px;resize:vertical;font-family:inherit;" oninput="validateAttrField(this)">${escapeHtml(defaultVal)}</textarea>
+    <div class="maoz-form-row attr-item ${finalAttr.required ? 'attr-required' : ''}">
+      <label class="maoz-form-label">${finalAttr.required ? '<span class="maoz-required">*</span>' : ''}简介：</label>
+      <div class="maoz-form-control">
+        <div class="maoz-input-wrapper" style="position:relative;">
+          <textarea class="maoz-textarea attr-field" data-attr-id="${finalAttr.id}" data-attr-name="${escapeAttr(finalAttr.name)}" data-required="${finalAttr.required ? '1' : '0'}" placeholder="商品描述、营销文本..." rows="4" oninput="validateAttrField(this)">${escapeHtml(defaultVal)}</textarea>
+          <span class="maoz-info-tip-corner" title="${escapeAttr(finalAttr.description || '商品描述、营销文本')}">ⓘ</span>
+        </div>
+      </div>
     </div>`;
 }
 
 function updateAnnotationMeta(container, attr) {
-  const finalAttr = (attr && attr.id) ? attr : ANNOTATION_DEFAULT;
-  const wrapper = container.querySelector('.attr-item');
-  if (!wrapper) return buildAnnotationField(container, attr);
-
-  const field = wrapper.querySelector('.attr-field');
-  if (!field) return;
-
-  field.dataset.attrId = String(finalAttr.id);
-  field.dataset.attrName = finalAttr.name;
-  field.dataset.required = finalAttr.required ? '1' : '0';
-
-  const labelSpan = wrapper.querySelector('span');
-  if (labelSpan) {
-    const requiredMark = finalAttr.required ? '<span class="required">*</span>' : '';
-    const descTip = finalAttr.description ? '<span class="label-tooltip" title="' + finalAttr.description.replace(/"/g, '&quot;') + '">?</span>' : '';
-    labelSpan.innerHTML = escapeHtml(finalAttr.name) + ' ' + requiredMark + ' ' + descTip;
-  }
-
-  if (finalAttr.required) wrapper.classList.add('attr-required');
-  else wrapper.classList.remove('attr-required');
+  buildAnnotationField(container, attr);
 }
 
 /** 折叠/展开属性分组 */

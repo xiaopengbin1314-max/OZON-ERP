@@ -165,13 +165,18 @@ function syncHeight() {
   const available = scroller.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)
   if (available > 240) shellHeight.value = available
 }
+function onCollectUpdated() {
+  void load()
+}
 onMounted(() => {
   void load()
   syncHeight()
   window.addEventListener('resize', syncHeight)
+  window.addEventListener('geekozon:collect-updated', onCollectUpdated)
 })
 onBeforeUnmount(() => {
   window.removeEventListener('resize', syncHeight)
+  window.removeEventListener('geekozon:collect-updated', onCollectUpdated)
   selected.value = new Set()
 })
 </script>

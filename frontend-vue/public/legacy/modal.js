@@ -35,10 +35,17 @@ const Modal = (() => {
         </div>
         <div class="modal-body">${options.body || ''}</div>
         ${options.footer ? `
-          <div class="modal-footer">
-            ${options.footer.map(btn =>
-              `<button class="btn ${btn.class || 'btn-primary'}" data-action="${btn.text}">${btn.text}</button>`
-            ).join('')}
+          <div class="modal-footer ${options.footerClass || ''}">
+            <div class="modal-footer-left">
+              ${options.footer.map((btn, idx) => btn.align === 'left' ?
+                `<button class="btn ${btn.class || 'btn-ghost'}" data-btn-idx="${idx}" data-action="${btn.text}">${btn.html || btn.text}</button>` : ''
+              ).join('')}
+            </div>
+            <div class="modal-footer-right">
+              ${options.footer.map((btn, idx) => btn.align !== 'left' ?
+                `<button class="btn ${btn.class || 'btn-primary'}" data-btn-idx="${idx}" data-action="${btn.text}">${btn.html || btn.text}</button>` : ''
+              ).join('')}
+            </div>
           </div>
         ` : ''}
       </div>`;
@@ -70,11 +77,20 @@ const Modal = (() => {
 
     // 底部按钮事件
     if (options.footer) {
-      overlay.querySelectorAll('.modal-footer .btn').forEach((btn, idx) => {
+      overlay.querySelectorAll('.modal-footer .btn').forEach((btn) => {
+        const idxStr = btn.dataset.btnIdx;
+        const idx = idxStr !== undefined ? Number(idxStr) : null;
         btn.addEventListener('click', () => {
-          const actionConfig = options.footer[idx];
-          if (actionConfig.onClick) actionConfig.onClick();
-          else close();
+          const actionConfig = idx !== null ? options.footer[idx] : null;
+          if (actionConfig && actionConfig.onClick) actionConfig.onClick();
+          else if (!actionConfig) {
+            const allBtns = Array.from(overlay.querySelectorAll('.modal-footer .btn'));
+            const fallbackIdx = allBtns.indexOf(btn);
+            if (options.footer[fallbackIdx]?.onClick) options.footer[fallbackIdx].onClick();
+            else close();
+          } else {
+            close();
+          }
         });
       });
     }

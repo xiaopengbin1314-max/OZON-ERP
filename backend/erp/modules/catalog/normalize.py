@@ -487,7 +487,10 @@ def classify_ozon_content(product_data: dict[str, Any]) -> str:
         mode = "plain_description" if str(product_data.get("description") or "").strip() else "none"; product_data["contentType"] = mode; return mode
     rich_json = rich_content_to_json(product_data.get("richContent"))
     if rich_json and evidence_mode != "none":
-        product_data["richContent"] = rich_json; product_data["contentType"] = "rich_content"; product_data["description"] = ""; return "rich_content"
+        product_data["richContent"] = rich_json
+        product_data["contentType"] = "rich_content"
+        # 保留纯文本描述，不强制置空，确保编辑页与上架属性4191完整有效
+        return "rich_content"
     product_data["richContent"] = ""; product_data["attributes"] = [a for a in (product_data.get("attributes") or []) if not is_rich_content_attr(a)]
     mode = "plain_description" if str(product_data.get("description") or "").strip() else "none"; product_data["contentType"] = mode; return mode
 

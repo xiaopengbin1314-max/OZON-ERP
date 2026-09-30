@@ -664,21 +664,21 @@ def _asset_to_catalog_payload(session, asset, source=None, enriched=None, all_so
     if hashtags:
         tag_str = " ".join(str(t).strip() for t in hashtags if str(t).strip())
         if tag_str:
-            product_attrs.append({"id": 23171, "name": "Хештеги", "values": [{"value": tag_str}]})
+            product_attrs.append({"id": 23171, "name": "Хештеги", "value": tag_str, "values": [{"value": tag_str}]})
     # 2. 描述属性 (4191)
     if description:
-        product_attrs.append({"id": 4191, "name": "Описание", "values": [{"value": description}]})
+        product_attrs.append({"id": 4191, "name": "Описание", "value": description, "values": [{"value": description}]})
     # 3. 视频属性 (21845 封面 / 21841 描述视频)
     if videos:
-        product_attrs.append({"id": 21845, "name": "视频封面", "values": [{"value": videos[0]}]})
+        product_attrs.append({"id": 21845, "name": "视频封面", "value": videos[0], "values": [{"value": videos[0]}]})
         if len(videos) > 1:
-            product_attrs.append({"id": 21841, "name": "产品描述视频", "values": [{"value": v} for v in videos[1:5]]})
+            product_attrs.append({"id": 21841, "name": "产品描述视频", "value": videos[1], "values": [{"value": v} for v in videos[1:5]]})
     # 4. 前台解析的规格参数（材质、颜色、适用范围等）
     for c in characteristics:
         title_k = str(c.get("title") or "").strip()
         val_v = str(c.get("value") or "").strip()
         if title_k and val_v:
-            product_attrs.append({"id": None, "name": title_k, "value": val_v})
+            product_attrs.append({"id": None, "name": title_k, "value": val_v, "values": [{"value": val_v}]})
 
     return {
         "platform": "ozon",

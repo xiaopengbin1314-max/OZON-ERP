@@ -8274,9 +8274,13 @@ function normalizeCollectedAttributes(attrs) {
         }
         return normalized;
       }
-      // 已是标准格式，透传
-      const sourceValue = a.value !== undefined && a.value !== null && a.value !== ''
-        ? a.value
+      // 提取 values 结构中的值，兼容嵌套与标量
+      let extractedVal = a.value;
+      if ((extractedVal === undefined || extractedVal === null || extractedVal === '') && Array.isArray(a.values) && a.values.length > 0) {
+        extractedVal = a.values.map(v => (v && (v.value ?? v.dictionary_value_id)) || '').filter(Boolean).join(' ');
+      }
+      const sourceValue = extractedVal !== undefined && extractedVal !== null && extractedVal !== ''
+        ? extractedVal
         : (a.sourceValue ?? a.source_value ?? '');
       const normalized = Object.assign({}, a, {
         value: normalizeAttributeValue(sourceValue),
@@ -8592,7 +8596,7 @@ function fillAttributeValues(savedAttrs) {
 
     // 1. 优先按 id 精确匹配（Ozon 属性已有 id 的情况，如用户曾手动填过）
     if (sa.id) {
-      targetEl = ozonFields.find(f => f.attrId === String(sa.id))?.el;
+      targetEl = ozonFields.find(f => String(f.attrId) === String(sa.id))?.el;
     }
 
     // 2. id 匹配失败时，按名称匹配（1688 采集属性只有 name，无 id）

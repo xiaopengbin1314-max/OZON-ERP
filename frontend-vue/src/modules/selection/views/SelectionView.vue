@@ -457,8 +457,24 @@ async function importSelectedToCatalog() {
   }
   importingToCatalog.value = true
   try {
-    const res = await http.post<{ converted: number; skipped: number; products: any[] }>('/api/selection/assets/to-catalog', { ids })
-    const d = res.data
+    const res = await http.post<{ converted?: number; skipped?: number; products?: any[]; jobId?: string }>('/api/selection/assets/to-catalog', { ids })
+    let d = res.data
+    if (d.jobId) {
+      toast(`已提交 ${ids.length} 款商品，后台正在导入；完成后会显示结果`, 'success')
+      selected.value = new Set()
+      for (;;) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1500))
+        const jobRes = await http.get<{ status: string; result?: { converted: number; skipped: number; products: any[] }; error?: string }>(`/api/jobs/${d.jobId}`)
+        const job = jobRes.data
+        if (job.status === 'completed' && job.result) {
+          d = job.result
+          break
+        }
+        if (job.status === 'failed' || job.status === 'interrupted') {
+          throw new Error(job.error || '后台导入任务失败，请查看系统任务记录')
+        }
+      }
+    }
     const msg = `已成功导入 ${d.converted} 款商品至采集箱${d.skipped ? `，跳过 ${d.skipped} 款` : ''}（已自动补全买家前台高清图、长描述与标签）`
     toast(msg, 'success')
     selected.value = new Set()

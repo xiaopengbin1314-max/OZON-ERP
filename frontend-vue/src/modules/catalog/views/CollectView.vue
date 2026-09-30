@@ -242,6 +242,7 @@ onBeforeUnmount(() => {
                       <span>1688: {{ row.sourceId }} ↗</span>
                     </a>
                     <span v-else-if="row.sourceId" class="source-tag-badge plain">1688: {{ row.sourceId }}</span>
+                    <button type="button" class="link-search1688" title="1688搜同款" @click.stop="search1688(row)">搜同款</button>
                   </div>
                 </div>
               </div>
@@ -320,6 +321,8 @@ td{overflow:hidden;text-overflow:ellipsis}
 .source-tag-badge{display:inline-flex;align-items:center;gap:3px;font-size:11px;font-weight:600;color:#ea580c;background:#fff7ed;border:1px solid #fed7aa;padding:1px 7px;border-radius:4px;text-decoration:none;line-height:1.4;transition:all .15s ease}
 .source-tag-badge:hover{background:#ffedd5;color:#c2410c;border-color:#fdba74}
 .source-tag-badge.plain{color:#94a3b8;background:#f8fafc;border-color:#e2e8f0}
+.link-search1688{border:0;background:none;color:#64748b;font-size:11px;cursor:pointer;padding:0;text-decoration:none}
+.link-search1688:hover{color:#ea580c;text-decoration:underline}
 .dim{color:#94a3b8}
 .badge{display:inline-block;background:#f4f4f5;color:#909399;border:1px solid #ececf0;border-radius:3px;padding:2px 8px;font-size:12px}
 .cat{color:#5a6a7d}

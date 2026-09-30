@@ -7,8 +7,14 @@ from sqlalchemy.orm import Session
 from ...core.config import APP_NAME, APP_VERSION
 from ...core.database import get_session, ping
 from .models import Notice, OzonSkuData
+from .service import get_system_capabilities
 
 router=APIRouter(tags=['system'])
+
+@router.get('/api/system/capabilities')
+def system_capabilities():
+    """获取工业级微内核状态与 8 大核心领域技能引擎能力看板数据。"""
+    return get_system_capabilities()
 
 @router.get('/api/system/info')
 def system_info():

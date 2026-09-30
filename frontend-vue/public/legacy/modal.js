@@ -24,7 +24,7 @@ const Modal = (() => {
   function show(options = {}) {
     const overlay = document.createElement('div');
     const sizeClass = options.size === 'xl' ? 'modal-xl' : options.size === 'lg' ? 'modal-lg' : options.size === 'sm' ? 'modal-sm' : options.size === 'xs' ? 'modal-xs' : '';
-    overlay.className = `modal-overlay${options.size ? ' ' + sizeClass : ''}`;
+    overlay.className = `modal-overlay${options.size ? ' ' + sizeClass : ''}${options.className ? ' ' + options.className : ''}`;
     // 根据堆栈深度设置 z-index，确保新弹窗在旧弹窗之上
     overlay.style.zIndex = BASE_Z_INDEX + stack.length;
     overlay.innerHTML = `

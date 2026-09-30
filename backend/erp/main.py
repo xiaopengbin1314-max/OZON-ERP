@@ -20,6 +20,9 @@ for module in modules:
     jobs.register_executor(module.key, module.worker_count)
     app.include_router(module.router)
 
+# 独立单线程队列：大批量采集箱导入和买家详情补全不占住 API 请求线程。
+jobs.register_executor("selection", max_workers=1)
+
 
 @app.on_event("startup")
 def _start_publish_poller() -> None:

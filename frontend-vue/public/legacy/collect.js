@@ -726,28 +726,26 @@ async function editProduct(id, opts = {}) {
   Modal.show({
     title: '编辑商品',
     size: 'xl',
+    className: 'product-editor-modal',
     beforeClose: _confirmDiscardIfDirty,
     body: `
-      <div class="edit-product-layout${!window._selectedCategory ? ' cat-step-pending' : ''}">
-        <!-- 左侧：产品列表 -->
+      <div class="edit-product-layout">
+        <!-- 左侧：产品列表侧边栏 -->
         <div class="edit-sidebar" id="editSidebar">
-          <div class="edit-sidebar-header">${opts.editorMode === 'online' ? 'Ozon 在线商品' : '产品列表'} (${editorProducts.length})</div>
+          <div class="edit-sidebar-header">
+            <span>${opts.editorMode === 'online' ? 'Ozon 在线商品' : '商品列表'}</span>
+            <span class="edit-sidebar-badge">${editorProducts.length}</span>
+          </div>
           <div class="edit-sidebar-list" id="editSidebarList">
             ${editorProducts.map((p, i) => `
               <div class="edit-sidebar-item${p.id === id ? ' active' : ''}" data-id="${p.id}" ${opts.editorMode === 'online' ? '' : `onclick="switchEditProduct('${p.id}')"`}>
                 <img class="edit-sidebar-thumb" src="${escapeAttr(proxyImage(p.images?.[0] || ''))}" alt="" loading="lazy" referrerpolicy="no-referrer"
                      onerror="this.onerror=null;this.src='data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%2260%22 height=%2260%22%3E%3Crect width=%22100%25%22 height=%22100%25%22 fill=%22%23f5f5f5%22/%3E%3Ctext x=%2250%25%22 y=%2255%25%22 text-anchor=%22middle%22 fill=%22%23ccc%22 font-size=%2211%22%3E无图%3C/text%3E%3C/svg%3E'">
                 <div class="edit-sidebar-text">
-                  <div class="edit-sidebar-title">${escapeHtml((p.title || '').slice(0, 40))}${(p.title || '').length > 40 ? '...' : ''}</div>
-                  <div class="edit-sidebar-source" title="${escapeAttr(p.sourceLink || p.sourceName || p.sourceId || '')}">
-                    <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="#6366F1" stroke="none"><path d="M6 2L3 6v14a2 2 0 002 2h14a2 2 0 002-2V6l-3-4H6zm3 19a1.5 1.5 0 110-3 1.5 1.5 0 010 3zm8 0a1.5 1.5 0 110-3 1.5 1.5 0 010 3zM9 2h6v4H9V2z"/></svg>
-                    ${p.sourceLink && p.sourceLink !== '#' ? '<span class="source-link-wrap" style="position:relative;display:inline-block;vertical-align:middle;">' +
-                      '<a class="source-link" href="' + escapeAttr(p.sourceLink) + '" target="_blank" style="color:inherit;">' + escapeHtml(p.sourceId ? (p.sourceId.startsWith('(') ? p.sourceId : '(' + p.sourceId + ')') : (p.sourceName || '-')) + '</a>' +
-                      '<div class="source-popover">' +
-                        '<span class="source-popover-label">' + escapeHtml(p.sourceName || '1688分销') + '</span>' +
-                        '<a class="source-popover-url" href="' + escapeAttr(p.sourceLink) + '" target="_blank">' + escapeHtml(p.sourceLink) + '</a>' +
-                      '</div>' +
-                    '</span>' : escapeHtml(p.sourceId ? (p.sourceId.startsWith('(') ? p.sourceId : '(' + p.sourceId + ')') : (p.sourceName || '-'))}
+                  <div class="edit-sidebar-title" title="${escapeAttr(p.title || '')}">${escapeHtml((p.title || '未命名商品').slice(0, 36))}${(p.title || '').length > 36 ? '...' : ''}</div>
+                  <div class="edit-sidebar-meta">
+                    <span class="edit-sidebar-sku" title="货号/SKU">${escapeHtml(p.sku || p.offerId || p.offer_id || p.sourceId || '-')}</span>
+                    ${p.price ? `<span class="edit-sidebar-price">¥${Number(p.price).toFixed(2)}</span>` : (p.sourcePrice ? `<span class="edit-sidebar-price">¥${Number(p.sourcePrice).toFixed(2)}</span>` : '')}
                   </div>
                 </div>
               </div>
@@ -755,447 +753,458 @@ async function editProduct(id, opts = {}) {
           </div>
         </div>
 
-        <!-- 右侧：锚点菜单 + 滚动编辑区 -->
+        <!-- 右侧：工作区（顶部商品摘要卡片 + 侧边导航锚点 + 卡片滚动内容区） -->
         <div class="edit-main">
+          <!-- 顶部商品摘要卡片 -->
+          <div class="edit-workspace-summary">
+            <div class="edit-workspace-summary__main">
+              <img class="summary-thumb" src="${escapeAttr(proxyImage(product.images?.[0] || ''))}" alt="" loading="lazy" referrerpolicy="no-referrer"
+                   onerror="this.onerror=null;this.src='data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%2260%22 height=%2260%22%3E%3Crect width=%22100%25%22 height=%22100%25%22 fill=%22%23f5f5f5%22/%3E%3Ctext x=%2250%25%22 y=%2255%25%22 text-anchor=%22middle%22 fill=%22%23ccc%22 font-size=%2211%22%3E无图%3C/text%3E%3C/svg%3E'">
+              <div class="summary-info">
+                <div class="summary-title" title="${escapeAttr(product.title || '')}">${escapeHtml(product.title || product.sourceName || '未命名商品')}</div>
+                <div class="summary-badges">
+                  <span class="summary-badge platform-badge">${product.platform === '1688' ? '1688 货源' : (product.store || 'Ozon')}</span>
+                  <span class="summary-badge sku-badge">Ozon SKU: ${escapeHtml(product.sourceExternalId || product.targetProductId || product.sku || product.sourceId || '-')}</span>
+                  <span class="summary-badge offer-badge">Offer ID: ${escapeHtml(product.offerId || product.offer_id || product.sku || '-')}</span>
+                  ${(product.targetProductUrl || product.sourceExternalId || (product.sku && /^\d+$/.test(product.sku))) ? `
+                    <a class="summary-link" href="${escapeAttr(product.targetProductUrl || (product.sourceExternalId ? 'https://www.ozon.ru/product/' + product.sourceExternalId : 'https://www.ozon.ru/product/' + product.sku))}" target="_blank" rel="noreferrer">
+                      <span>目标商品</span>
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+                    </a>
+                  ` : ''}
+                </div>
+              </div>
+            </div>
+            <div class="edit-workspace-summary__meta">
+              <div class="summary-stat-item">
+                <span class="stat-label">售价</span>
+                <span class="stat-val price-val">¥${product.price ? Number(product.price).toFixed(2) : '-'}</span>
+              </div>
+              <div class="summary-stat-item">
+                <span class="stat-label">库存</span>
+                <span class="stat-val stock-val">${product.stock ?? (product.skus?.[0]?.stock ?? 100)}</span>
+              </div>
+              <div class="summary-stat-item">
+                <span class="stat-label">状态</span>
+                <span class="stat-val status-val">${product.status === 'published' ? '已发布' : (product.status === 'scheduled' ? '定时发布' : '待上架')}</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 导航锚点菜单（垂直侧边导航） -->
           <ul class="scroll-menu-nav" id="editAnchorMenu">
-            <li class="scroll-menu-nav__item is-active" data-section="basic" onclick="scrollToSection('basic')"><div>基本信息</div></li>
-            <li class="scroll-menu-nav__item" data-section="category" onclick="scrollToSection('category')"><div>类目&属性</div></li>
-            <li class="scroll-menu-nav__item" data-section="images" onclick="scrollToSection('images')"><div>产品图片</div></li>
-            <li class="scroll-menu-nav__item" data-section="video" onclick="scrollToSection('video')"><div>产品视频</div></li>
-            <li class="scroll-menu-nav__item" data-section="other" onclick="scrollToSection('other')"><div>其他信息</div></li>
-            <li class="scroll-menu-nav__item" data-section="source" onclick="scrollToSection('source')"><div>货源链接</div></li>
+            <li class="scroll-menu-nav__item is-active" data-section="basic" onclick="scrollToSection('basic')">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>
+              <span>基本信息</span>
+            </li>
+            <li class="scroll-menu-nav__item" data-section="category" onclick="scrollToSection('category')">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></svg>
+              <span>类目与属性</span>
+            </li>
+            <li class="scroll-menu-nav__item" data-section="sku" onclick="scrollToSection('sku')">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>
+              <span>SKU 规格</span>
+            </li>
+            <li class="scroll-menu-nav__item" data-section="media" onclick="scrollToSection('media')">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg>
+              <span>媒体</span>
+            </li>
+            <li class="scroll-menu-nav__item" data-section="source" onclick="scrollToSection('source')">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>
+              <span>货源</span>
+            </li>
+            <li class="scroll-menu-nav__item" data-section="logistics" onclick="scrollToSection('logistics')">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="1" y="3" width="15" height="13"></rect><polygon points="16 8 20 8 23 11 23 16 16 16 16 8"></polygon><circle cx="5.5" cy="18.5" r="2.5"></circle><circle cx="18.5" cy="18.5" r="2.5"></circle></svg>
+              <span>物流计价</span>
+            </li>
           </ul>
 
+          <!-- 滚动内容区 -->
           <div class="edit-content" id="editContent">
 
-            <!-- 基本信息 -->
+            <!-- 1. 基本信息 -->
             <div class="edit-panel" data-panel="basic" id="section-basic">
               <div class="edit-panel-box">
+                <div class="edit-section-heading">
+                  <div class="edit-section-heading__icon">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>
+                  </div>
+                  <div>
+                    <h3>基本信息</h3>
+                    <span>商品的标题、货号、售价、库存及基础说明</span>
+                  </div>
+                </div>
 
-              <!-- 产品标题 -->
-              <div class="jx-form-item asterisk-left jx-form-item--label-top">
-                <label class="jx-form-item__label">
-                  <span>产品标题</span>
-                  <button type="button" class="pro-button-ai label-operator" onclick="aiGenerateField('title')">
-                    <i data-lucide="sparkles" style="width:14px;height:14px;"></i>AI生成
-                  </button>
-                  <button type="button" class="pro-button-plain" onclick="document.getElementById('editTitle').value='';updateTitleCount()">重置标题</button>
-                </label>
-                <div class="jx-form-item__content">
-                  <div class="chat-gpt-panel is-title">
-                    <div class="jx-input jx-input--small jx-input--suffix pro-input">
-                      <div class="jx-input__wrapper">
-                        <input class="jx-input__inner" type="text" maxlength="200" id="editTitle" oninput="updateTitleCount()" value="${escapeAttr(product.title || '')}" placeholder="">
-                        <span class="jx-input__suffix">
-                          <span class="jx-input__suffix-inner">
-                            <a href="javascript:;" class="jx-link upper-first-tag" onclick="toUpperCaseFirst()" title="首字母大写">Abc</a>
-                            <div class="jx-divider jx-divider--vertical word-limit-divider"></div>
-                            <span class="jx-input__count"><span class="jx-input__count-inner" id="titleCount">${(product.title || '').length} / 200</span></span>
-                          </span>
-                        </span>
+                <div class="modern-form-grid">
+                  <!-- 产品标题 -->
+                  <div class="form-group-item full-row">
+                    <label class="form-item-label">
+                      <span>Ozon 标题 <span class="required-star">*</span></span>
+                      <div class="label-actions">
+                        <button type="button" class="btn-text-action" onclick="aiGenerateField('title')">
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"></path></svg>
+                          AI生成标题
+                        </button>
+                        <button type="button" class="btn-text-action" onclick="toUpperCaseFirst()">首字母大写</button>
+                        <button type="button" class="btn-text-action" onclick="document.getElementById('editTitle').value='';updateTitleCount();syncSummaryLive()">清空</button>
                       </div>
-                    </div>
-                    <div>
-                      <div class="tips-box">1、每个SKU优先使用SKU标题(可在SKU列表模块进行维护)，当无SKU标题时，则使用SPU标题</div>
-                      <div class="tips-box">2、若不设置标题，Ozon官方会根据产品信息自动生成标题</div>
+                    </label>
+                    <div class="input-with-counter">
+                      <textarea class="modern-textarea title-textarea" id="editTitle" maxlength="255" rows="2" oninput="updateTitleCount();syncSummaryLive()" placeholder="请输入 Ozon 商品标题...">${escapeHtml(product.title || '')}</textarea>
+                      <span class="input-counter" id="titleCount">${(product.title || '').length} / 255</span>
                     </div>
                   </div>
+
+                  <!-- 货号/SKU -->
+                  <div class="form-group-item">
+                    <label class="form-item-label"><span>Offer ID / 货号 <span class="required-star">*</span></span></label>
+                    <input type="text" class="modern-input" id="editSkuInput" value="${escapeAttr(product.sku || product.offerId || product.offer_id || '')}" placeholder="商家自定唯一货号">
+                  </div>
+
+                  <!-- 商品分组 -->
+                  <div class="form-group-item">
+                    <label class="form-item-label"><span>商品分组</span></label>
+                    <input type="text" class="modern-input" id="editGroupInput" value="${escapeAttr(product.group || '')}" placeholder="如：家居/数码/服饰">
+                  </div>
+
+                  <!-- 售价 (CNY/RUB) -->
+                  <div class="form-group-item">
+                    <label class="form-item-label"><span>售价 (¥ / ₽) <span class="required-star">*</span></span></label>
+                    <div class="input-with-suffix">
+                      <input type="number" step="0.01" class="modern-input" id="editPriceInput" value="${escapeAttr(product.price ?? '')}" placeholder="0.00" oninput="syncSummaryLive()">
+                      <span class="input-suffix">CNY</span>
+                    </div>
+                  </div>
+
+                  <!-- 库存 -->
+                  <div class="form-group-item">
+                    <label class="form-item-label"><span>库存数量 <span class="required-star">*</span></span></label>
+                    <input type="number" class="modern-input" id="editStockInput" value="${escapeAttr(product.stock ?? 100)}" placeholder="100" oninput="syncSummaryLive()">
+                  </div>
+
+                  <!-- VAT增值税 -->
+                  <div class="form-group-item">
+                    <label class="form-item-label"><span>VAT 增值税率</span></label>
+                    <div class="pill-radio-group" id="vatRadioGroup">
+                      <label class="pill-radio${!product.vatRate || product.vatRate === '' ? ' is-checked' : ''}">
+                        <input type="radio" name="vatRate" value="" ${!product.vatRate || product.vatRate === '' ? 'checked' : ''} onchange="updateVatRadio(this)">
+                        <span>豁免 (0%)</span>
+                      </label>
+                      <label class="pill-radio${product.vatRate === '10' ? ' is-checked' : ''}">
+                        <input type="radio" name="vatRate" value="10" ${product.vatRate === '10' ? 'checked' : ''} onchange="updateVatRadio(this)">
+                        <span>10%</span>
+                      </label>
+                      <label class="pill-radio${product.vatRate === '20' ? ' is-checked' : ''}">
+                        <input type="radio" name="vatRate" value="20" ${product.vatRate === '20' ? 'checked' : ''} onchange="updateVatRadio(this)">
+                        <span>20%</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  <!-- 付费推广 / 积分评价 -->
+                  <div class="form-group-item">
+                    <label class="form-item-label"><span>付费推广</span></label>
+                    <label class="modern-checkbox-label">
+                      <input type="checkbox" id="editPointsForReviews" ${product.pointsForReviews === 'enable' ? 'checked' : ''} true-value="enable" false-value="disable" onchange="this.value=this.checked?'enable':'disable'">
+                      <span>开启积分评价 (Points for reviews)</span>
+                    </label>
+                  </div>
+
+                  <!-- 简介（Аннотация / 商品描述） -->
+                  <div class="form-group-item full-row" id="annotationAttr"></div>
+
+                  <!-- JSON富内容（Rich-контент JSON）与长图预览 -->
+                  <div class="form-group-item full-row" id="richContentAttr"></div>
+
+                  <!-- 型号名称类目属性 -->
+                  <div class="form-group-item full-row" id="modelAttr"></div>
                 </div>
-              </div>
-
-              <!-- 简介（Аннотация）：作为通用属性，由类目属性加载时自动适配 -->
-              <div id="annotationAttr"></div>
-
-              <!-- JSON富内容（Rich-контент JSON）：作为通用属性，由类目属性加载时自动适配 -->
-              <div id="richContentAttr"></div>
-
-              <!-- 型号名称类目属性：作为通用属性，由类目属性加载时自动适配 -->
-              <div id="modelAttr"></div>
-
-              <!-- VAT增值税 -->
-              <div class="jx-form-item asterisk-left jx-form-item--label-top is-required">
-                <label class="jx-form-item__label"><span>VAT增值税</span></label>
-                <div class="jx-form-item__content">
-                  <div class="pro-radio-group is-horizontal">
-                    <div class="jx-radio-group" id="vatRadioGroup">
-                      <label class="jx-radio jx-radio--small${!product.vatRate || product.vatRate === '' ? ' is-checked' : ''}">
-                        <span class="jx-radio__input${!product.vatRate || product.vatRate === '' ? ' is-checked' : ''}">
-                          <input class="jx-radio__original" name="vatRate" type="radio" value="" ${!product.vatRate || product.vatRate === '' ? 'checked' : ''} onchange="updateVatRadio(this)">
-                          <span class="jx-radio__inner"></span>
-                        </span>
-                        <span class="jx-radio__label">豁免</span>
-                      </label>
-                      <label class="jx-radio jx-radio--small${product.vatRate === '10' ? ' is-checked' : ''}">
-                        <span class="jx-radio__input${product.vatRate === '10' ? ' is-checked' : ''}">
-                          <input class="jx-radio__original" name="vatRate" type="radio" value="10" ${product.vatRate === '10' ? 'checked' : ''} onchange="updateVatRadio(this)">
-                          <span class="jx-radio__inner"></span>
-                        </span>
-                        <span class="jx-radio__label">10%</span>
-                      </label>
-                      <label class="jx-radio jx-radio--small${product.vatRate === '20' ? ' is-checked' : ''}">
-                        <span class="jx-radio__input${product.vatRate === '20' ? ' is-checked' : ''}">
-                          <input class="jx-radio__original" name="vatRate" type="radio" value="20" ${product.vatRate === '20' ? 'checked' : ''} onchange="updateVatRadio(this)">
-                          <span class="jx-radio__inner"></span>
-                        </span>
-                        <span class="jx-radio__label">20%</span>
-                      </label>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <!-- 包裹重量尺寸 -->
-              <div class="jx-form-item asterisk-left jx-form-item--label-top is-required package-info-form-item">
-                <label class="jx-form-item__label"><span>包裹重量尺寸</span></label>
-                <div class="jx-form-item__content">
-                  <div class="pro-radio-group is-horizontal">
-                    <div class="jx-radio-group package-info-box">
-                      <label class="jx-radio jx-radio--small${product.packageMode === 'spu' ? ' is-checked' : ''}">
-                        <span class="jx-radio__input${product.packageMode === 'spu' ? ' is-checked' : ''}">
-                          <input class="jx-radio__original" name="packageMode" type="radio" value="spu" ${product.packageMode === 'spu' ? 'checked' : ''} onchange="updatePackageMode(this)">
-                          <span class="jx-radio__inner"></span>
-                        </span>
-                        <span class="jx-radio__label">按SPU设置 <i class="pro-icon-question" title="所有SKU共享同一组重量尺寸">?</i></span>
-                      </label>
-                      <label class="jx-radio jx-radio--small${(!product.packageMode || product.packageMode === 'sku') ? ' is-checked' : ''}">
-                        <span class="jx-radio__input${(!product.packageMode || product.packageMode === 'sku') ? ' is-checked' : ''}">
-                          <input class="jx-radio__original" name="packageMode" type="radio" value="sku" ${(!product.packageMode || product.packageMode === 'sku') ? 'checked' : ''} onchange="updatePackageMode(this)">
-                          <span class="jx-radio__inner"></span>
-                        </span>
-                        <span class="jx-radio__label">按SKU设置 <i class="pro-icon-question" title="每个SKU有独立的重量尺寸，在SKU表格中填写">?</i></span>
-                      </label>
-                    </div>
-                  </div>
-                  <div class="dims-grid" id="spuDimsGrid" style="${(!product.packageMode || product.packageMode === 'sku') ? 'display:none;' : ''}">
-                    <div class="dim-item">
-                      <span class="dim-label">重量(g)</span>
-                      <input type="number" class="form-input dim-input" id="editWeight" placeholder="-" value="${escapeAttr(product.weight ?? '')}">
-                    </div>
-                    <div class="dim-item">
-                      <span class="dim-label">长(mm)</span>
-                      <input type="number" class="form-input dim-input" id="editLength" placeholder="-" value="${escapeAttr(product.length ?? '')}">
-                    </div>
-                    <div class="dim-item">
-                      <span class="dim-label">宽(mm)</span>
-                      <input type="number" class="form-input dim-input" id="editWidth" placeholder="-" value="${escapeAttr(product.width ?? '')}">
-                    </div>
-                    <div class="dim-item">
-                      <span class="dim-label">高(mm)</span>
-                      <input type="number" class="form-input dim-input" id="editHeight" placeholder="-" value="${escapeAttr(product.height ?? '')}">
-                    </div>
-                  </div>
-                  <div id="skuDimsHint" style="display:${(!product.packageMode || product.packageMode === 'sku') ? 'block' : 'none'};color:var(--text-tertiary);font-size:12px;margin-top:6px;">按SKU设置模式下，请在下方"类目&属性"区块的SKU表格中填写每个SKU的重量和尺寸</div>
-                  <div class="volume-calc" id="volumeCalc"></div>
-                </div>
-              </div>
-
               </div>
             </div>
 
-            <!-- 类目&属性 -->
+            <!-- 2. 类目与属性 -->
             <div class="edit-panel" data-panel="category" id="section-category">
               <div class="edit-panel-box">
-
-              <div class="form-group">
-                <label class="form-label">商品类目 <span class="required">*</span></label>
-                <div class="category-path">
-                  <span class="category-breadcrumb" id="editCategoryBreadcrumb">${escapeHtml((product.categoryMatch && product.categoryMatch.matched) ? (product.categoryMatch.label || '') : (product.category || '-'))}</span>
-                  ${(product.categoryMatch && product.categoryMatch.matched) ? `<span class="cat-match-badge cat-match-badge-${product.categoryMatch.confidence}" title="匹配置信度: ${product.categoryMatch.confidence === 'high' ? '高' : '中'}">自动匹配</span>` : ''}
-                  ${(product.categoryMatch && !product.categoryMatch.matched && product.category) ? `<span class="cat-match-badge cat-match-badge-low" title="未自动匹配到Ozon类目">待匹配</span>` : ''}
-                  <button class="action-link" onclick="openCategorySelector()">修改类目</button>
+                <div class="edit-section-heading">
+                  <div class="edit-section-heading__icon">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></svg>
+                  </div>
+                  <div>
+                    <h3>类目与属性</h3>
+                    <span>Ozon 类目归属、类型、品牌及规格参数属性</span>
+                  </div>
                 </div>
-                ${(product.categoryMatch && product.categoryMatch.matched && product.category && product.category !== product.categoryMatch.label) ? `<div class="cat-source-hint">原始分类: ${escapeHtml(product.category)}</div>` : ''}
-                <input type="hidden" id="editCategoryValue" value="${escapeAttr((product.categoryMatch && product.categoryMatch.matched) ? (product.categoryMatch.label || '') : (product.category || ''))}">
-                <div class="cat-source-hint" id="editProductType" style="margin-top:6px;">
-                  商品类型：${escapeHtml(product.typeName || (product.typeId ? `Type ID ${product.typeId}` : '-'))}
+
+                <!-- 类目选择卡片 -->
+                <div class="category-card-wrap">
+                  <div class="category-card-main">
+                    <div class="category-card-breadcrumb">
+                      <span class="cat-label">当前类目：</span>
+                      <span class="category-breadcrumb" id="editCategoryBreadcrumb">${escapeHtml((product.categoryMatch && product.categoryMatch.matched) ? (product.categoryMatch.label || '') : (product.category || '-'))}</span>
+                      ${(product.categoryMatch && product.categoryMatch.matched) ? `<span class="cat-match-badge cat-match-badge-${product.categoryMatch.confidence}">自动匹配</span>` : ''}
+                      ${(product.categoryMatch && !product.categoryMatch.matched && product.category) ? `<span class="cat-match-badge cat-match-badge-low">待匹配</span>` : ''}
+                    </div>
+                    <div class="category-card-type" id="editProductType">
+                      商品类型 (8229)：<strong>${escapeHtml(product.typeName || (product.typeId ? `Type ID ${product.typeId}` : '-'))}</strong>
+                    </div>
+                    ${(product.categoryMatch && product.categoryMatch.matched && product.category && product.category !== product.categoryMatch.label) ? `<div class="cat-source-hint">原始分类: ${escapeHtml(product.category)}</div>` : ''}
+                    <input type="hidden" id="editCategoryValue" value="${escapeAttr((product.categoryMatch && product.categoryMatch.matched) ? (product.categoryMatch.label || '') : (product.category || ''))}">
+                  </div>
+                  <div class="category-card-actions">
+                    <button type="button" class="btn btn-sm btn-outline-primary" onclick="openCategorySelector()">修改类目</button>
+                    <button type="button" class="btn btn-sm btn-ghost" onclick="aiMatchCategoryForProduct()">重新匹配</button>
+                  </div>
                 </div>
-              </div>
 
-              <!-- 公共属性 -->
-              <div class="form-group">
-                <label class="form-label">公共属性</label>
-                <div id="attrList">
-                  <div style="text-align:center;color:var(--text-tertiary);padding:16px 0;font-size:13px;">请先选择商品类目</div>
+                <!-- 公共与类目特有属性网格 -->
+                <div class="category-attributes-container">
+                  <div class="sub-section-title">类目必填与特有属性</div>
+                  <div id="attrList">
+                    <div class="attr-loading-placeholder">请选择或确认商品类目以加载属性...</div>
+                  </div>
                 </div>
-              </div>
-
-              <!-- 销售属性/SKU信息 -->
-              <div class="form-group">
-                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
-                  <label class="form-label" style="margin:0;">销售属性/SKU信息</label>
-                  <select id="skuTemplateSelect" style="font-size:12px;padding:4px 24px 4px 8px;border-radius:6px;border:1px solid var(--border-color);background:var(--bg-primary);color:var(--text-primary);cursor:pointer;appearance:none;background-image:url('data:image/svg+xml;utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2212%22 height=%2212%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22%23999%22 stroke-width=%222%22><path d=%22M6 9l6 6 6-6%22/></svg>');background-repeat:no-repeat;background-position:right 6px center;" onchange="onSkuTemplateChange(this.value)">
-                    <option value="">已用SKU模板</option>
-                  </select>
-                </div>
-                <div id="skuAttrList"></div>
-
-              </div>
-
-              <!-- SKU列表 -->
-              <div class="form-group">
-                <label class="form-label">SKU列表</label>
-                <div id="skuTableWrap">
-                  <div style="text-align:center;color:var(--text-tertiary);padding:16px 0;font-size:13px;">添加销售属性后自动生成SKU组合</div>
-                </div>
-              </div>
-
               </div>
             </div>
 
-            <!-- 产品图片 -->
-            <div class="edit-panel" data-panel="images" id="section-images">
+            <!-- 3. SKU 规格 -->
+            <div class="edit-panel" data-panel="sku" id="section-sku">
               <div class="edit-panel-box">
-
-                <!-- 产品图片标题 -->
-                <div class="sku-image-title">产品图片<span class="required-mark">*</span></div>
-
-                <!-- SKU图片标题栏 -->
-                <div class="sku-image-header">
+                <div class="edit-section-heading">
+                  <div class="edit-section-heading__icon">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>
+                  </div>
                   <div>
-                    SKU图片
-                    <span class="sku-image-count">（已选 <span id="skuImageCount">0</span> 张）</span>
+                    <h3>SKU 规格</h3>
+                    <span>多规格变体、销售属性矩阵与SKU明细表</span>
                   </div>
-                  <div class="sku-image-controls">
-                    <label class="control-checkbox"><input type="checkbox" id="selectTop30" onchange="onSelectTop30Change()"> 选中前30张</label>
-                    <label class="control-checkbox"><input type="checkbox" id="showLargePreview" checked onchange="refreshAllSkuImageCells()"> 显示大图预览</label>
-                    <label class="control-checkbox"><input type="checkbox" id="showImageSize" checked onchange="refreshAllSkuImageCells()"> 显示图片尺寸</label>
+                  <div class="heading-actions">
+                    <select id="skuTemplateSelect" class="modern-select sku-template-select" onchange="onSkuTemplateChange(this.value)">
+                      <option value="">应用常用SKU模板</option>
+                    </select>
                   </div>
                 </div>
 
-                <!-- 规则提示 -->
-                <div class="sku-image-rules">
-                  每个SKU图片 <span class="rule-highlight">最少1张，最多30张</span>，其中<span class="rule-highlight">第一张为主图</span>。格式：jpeg、jpg、png。图片比例建议为3:4，尺寸需从 200px*200px到4320px*7680px。大小不超过10MB。背景：白色或浅色。
-                  <a href="#" class="rule-link" onclick="return false;">了解更多规则</a>
+                <!-- 销售属性卡片 -->
+                <div class="sub-card-box">
+                  <div class="sub-section-title">销售属性组合</div>
+                  <div id="skuAttrList"></div>
                 </div>
 
-                <!-- SKU图片表格 -->
-                <div class="sku-image-table-wrap">
-                  <table class="sku-image-table" id="skuImageTable">
-                    <thead>
-                      <tr>
-                        <th class="col-sku">SKU选项</th>
-                        <th class="col-img">图片</th>
-                      </tr>
-                    </thead>
-                    <tbody id="skuImageTableBody">
-                      <tr>
-                        <td colspan="2" class="table-empty">添加销售属性后在此处管理各SKU图片</td>
-                      </tr>
-                    </tbody>
-                  </table>
+                <!-- SKU列表 -->
+                <div class="sub-card-box">
+                  <div class="sub-section-title">SKU 明细矩阵</div>
+                  <div id="skuTableWrap">
+                    <div class="attr-loading-placeholder">添加销售属性后自动生成 SKU 组合表格</div>
+                  </div>
                 </div>
 
                 <!-- 颜色样本 -->
                 <div class="color-sample-section">
                   <div class="color-sample-header">
-                    <div class="color-sample-title">颜色样本</div>
+                    <div class="color-sample-title">颜色样本图预览</div>
                     <div class="color-sample-actions">
-                      <button class="cs-btn cs-btn-translate" type="button">
-                        <i data-lucide="languages" style="width:14px;height:14px;"></i>
-                        图片翻译
-                      </button>
-                      <button class="cs-btn cs-btn-edit" type="button">
-                        <i data-lucide="image-plus" style="width:14px;height:14px;"></i>
-                        图片编辑
-                      </button>
-                      <button class="cs-btn cs-btn-batch" type="button">
-                        <i data-lucide="upload-cloud" style="width:14px;height:14px;"></i>
-                        批量传图
-                      </button>
-                      <button class="cs-btn cs-btn-auto" type="button">
-                        一键自动填充
-                      </button>
-                      <button class="cs-btn cs-btn-apply" type="button">
-                        应用至SKU主图
-                      </button>
-                      <button class="cs-btn cs-btn-batch-del" type="button">
-                        批量删除
-                      </button>
-                      <button class="cs-btn cs-btn-export" type="button">
-                        <i data-lucide="download" style="width:14px;height:14px;"></i>
-                        导出图片
-                      </button>
+                      <button class="cs-btn cs-btn-auto" type="button">一键自动填充</button>
+                      <button class="cs-btn cs-btn-apply" type="button">应用至SKU主图</button>
                     </div>
                   </div>
-
-                  <div class="color-sample-controls">
-                    <label class="control-checkbox">
-                      <input type="checkbox"> 全选
-                    </label>
-                    <label class="control-checkbox">
-                      <input type="checkbox" checked> 显示大图预览
-                    </label>
-                  </div>
-
-                  <div class="color-sample-warnings">
-                    <p><span class="warning-num">1.</span>若产品类目支持上传颜色样本，上传后会自动发布到Ozon后台，若不支持，颜色样本不会发布至Ozon后台</p>
-                    <p><span class="warning-num">2.</span>可使用商品图片展示商品颜色 —————— 例如：衣服上的图案、油漆或口红的样子等。这样，买家将在切换器中看见的不显示标准圆形按钮，而是商品小图片。</p>
-                    <p class="warning-format">图片大小不超过10MB，支持JPG、JPEG、PNG格式，大小200*200 - 4320*7680</p>
-                  </div>
-
-                  <div class="color-sample-grid" id="colorSampleGrid">
-                    <!-- 动态生成：由 renderColorSamples() 根据 SKU 颜色属性渲染 -->
-                  </div>
+                  <div class="color-sample-grid" id="colorSampleGrid"></div>
                 </div>
-
               </div>
             </div>
 
-            <!-- 产品视频 -->
-            <div class="edit-panel" data-panel="video" id="section-video">
+            <!-- 4. 媒体 -->
+            <div class="edit-panel" data-panel="media" id="section-media">
               <div class="edit-panel-box">
-                <div class="sku-image-title">产品视频</div>
-                <div class="product-video-info-box">
-
-                  <!-- 视频规则说明 -->
-                  <div class="video-tips">
-                    <li class="video-tips-item">因视频文件会占用大量服务器资源，<span class="color-light-red">请视频上传7天内完成产品发布，过期将会被清除；</span></li>
-                    <li class="video-tips-item">格式格式:MP4，MOV；视频封面最多可上传1条；视频大小不能超过20MB。视频封面建议无边框与页边，且视频时长小于30秒</li>
-                    <li class="video-tips-item">产品描述视频最多可上传5条，大小不能超过200MB；</li>
+                <div class="edit-section-heading">
+                  <div class="edit-section-heading__icon">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg>
                   </div>
+                  <div>
+                    <h3>媒体资源</h3>
+                    <span>主图轮播图池、细节图及视频管理</span>
+                  </div>
+                </div>
 
-                  <div class="vide-box">
-                    <!-- 封面视频 -->
-                    <div class="cover-video-box">
-                      <div class="upload-video-box">
+                <!-- 图片管理 -->
+                <div class="sub-card-box">
+                  <div class="sku-image-header">
+                    <div class="sub-section-title" style="margin:0;">
+                      商品图片池 <span class="sku-image-count">（已选 <span id="skuImageCount">0</span> 张）</span>
+                    </div>
+                    <div class="sku-image-controls">
+                      <label class="control-checkbox"><input type="checkbox" id="selectTop30" onchange="onSelectTop30Change()"> 选中前30张</label>
+                      <label class="control-checkbox"><input type="checkbox" id="showLargePreview" checked onchange="refreshAllSkuImageCells()"> 大图预览</label>
+                      <label class="control-checkbox"><input type="checkbox" id="showImageSize" checked onchange="refreshAllSkuImageCells()"> 显示尺寸</label>
+                    </div>
+                  </div>
+                  <div class="sku-image-rules">
+                    每个SKU图片 <span class="rule-highlight">1~30 张</span>，第一张为主图。支持 JPG、JPEG、PNG，大小≤10MB。
+                  </div>
+                  <div class="sku-image-table-wrap">
+                    <table class="sku-image-table" id="skuImageTable">
+                      <thead>
+                        <tr>
+                          <th class="col-sku">SKU选项</th>
+                          <th class="col-img">图片池</th>
+                        </tr>
+                      </thead>
+                      <tbody id="skuImageTableBody">
+                        <tr>
+                          <td colspan="2" class="table-empty">添加销售属性后在此处管理各 SKU 图片</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <!-- 视频管理 -->
+                <div class="sub-card-box">
+                  <div class="sub-section-title">商品视频</div>
+                  <div class="product-video-info-box">
+                    <div class="vide-box modern-video-box">
+                      <!-- 封面视频 -->
+                      <div class="cover-video-box">
                         <div class="upload-video-box__header">
-                          <div class="cover-label">封面视频 <span class="info-icon" title="视频封面建议无边框与页边，时长小于30秒">&#9432;</span>：</div>
+                          <div class="cover-label">封面视频 <span class="info-icon" title="建议无边框与页边，时长小于30秒">&#9432;</span></div>
                           <div class="generate-video-box">
-                            <button class="video-action-btn" title="视频翻译" onclick="videoTranslate()">
-                              <i data-lucide="languages" style="width:14px;height:14px;"></i>视频翻译
+                            <button type="button" class="video-action-btn" title="AI图生视频" onclick="aiGenerateVideo()">
+                              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"></path></svg>AI视频
                             </button>
-                            <button class="video-action-btn btn-new" title="AI图生视频" onclick="aiGenerateVideo()">
-                              <i data-lucide="sparkles" style="width:14px;height:14px;"></i>AI图生视频<span class="new-badge">NEW</span>
-                            </button>
-                            <button class="video-action-btn" title="剪辑视频" onclick="editVideo()" disabled>
-                              <i data-lucide="scissors" style="width:14px;height:14px;"></i>剪辑视频
-                            </button>
-                            <button class="video-action-btn" title="一键生成" onclick="oneClickGenerateVideo()">
-                              <i data-lucide="wand-2" style="width:14px;height:14px;"></i>一键生成
-                            </button>
-                            <button class="video-action-btn" title="制作视频" onclick="makeVideo()">
-                              <i data-lucide="clapperboard" style="width:14px;height:14px;"></i>制作视频
-                            </button>
+                            <button type="button" class="video-action-btn" title="一键生成" onclick="oneClickGenerateVideo()">一键生成</button>
                           </div>
                         </div>
                         <div class="upload-video-container">
-                          <div class="upload-video-left">
-                            <input type="hidden" id="editCoverVideoUrl" value="${escapeAttr(product.coverVideoUrl || '')}">
-                            <div class="video-wrap add-video-box ${product.coverVideoUrl ? 'has-video' : ''}" id="coverVideoWrap" onclick="document.getElementById('coverVideoFile').click()">
-                              ${product.coverVideoUrl
-                                ? `<video src="${escapeAttr(product.coverVideoUrl)}" muted></video><button class="video-delete-btn" onclick="event.stopPropagation();clearCoverVideo(event)">&times;</button>`
-                                : `<i data-lucide="plus" style="width:24px;height:24px;color:#bbb;"></i>`}
-                            </div>
+                          <input type="hidden" id="editCoverVideoUrl" value="${escapeAttr(product.coverVideoUrl || '')}">
+                          <div class="video-wrap add-video-box ${product.coverVideoUrl ? 'has-video' : ''}" id="coverVideoWrap" onclick="document.getElementById('coverVideoFile').click()">
+                            ${product.coverVideoUrl
+                              ? `<video src="${escapeAttr(product.coverVideoUrl)}" muted></video><button class="video-delete-btn" onclick="event.stopPropagation();clearCoverVideo(event)">&times;</button>`
+                              : `<div class="upload-placeholder"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" stroke-width="2"><polygon points="23 7 16 12 23 17 23 7"></polygon><rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect></svg><span>上传封面视频</span></div>`}
                           </div>
-                          <div class="upload-video-right"></div>
+                          <input class="jx-upload__input" id="coverVideoFile" name="video" accept=".mp4,.mov" type="file" style="display:none;" onchange="handleCoverVideoUpload(this)">
                         </div>
-                        <div class="upload-video-container-footer"></div>
                       </div>
-                      <div class="hidden-video-upload">
-                        <input class="jx-upload__input" id="coverVideoFile" name="video" accept=".mp4,.mov" type="file" style="display:none;" onchange="handleCoverVideoUpload(this)">
-                      </div>
-                    </div>
 
-                    <!-- 分隔线 -->
-                    <div class="video-divider"></div>
-
-                    <!-- 产品描述视频 -->
-                    <div class="desc-video-box">
-                      <div class="desc-video-label">产品描述视频 <span class="info-icon" title="最多5条">&#9432;</span>：</div>
-                      <div class="video-list" id="descVideoList">
-                        <div class="upload-video-box">
+                      <!-- 描述视频 -->
+                      <div class="desc-video-box">
+                        <div class="desc-video-label">产品描述视频 <span class="info-icon" title="最多5条">&#9432;</span></div>
+                        <div class="video-list" id="descVideoList">
                           <div class="upload-video-container">
-                            <div class="upload-video-left">
-                              <div class="video-wrap add-video-box" onclick="document.getElementById('descVideoFile').click()">
-                                <i data-lucide="plus" style="width:24px;height:24px;color:#bbb;"></i>
+                            <div class="video-wrap add-video-box" onclick="document.getElementById('descVideoFile').click()">
+                              <div class="upload-placeholder">
+                                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+                                <span>添加视频</span>
                               </div>
                             </div>
                             <div class="upload-video-right" id="descVideoPreview">
-                              ${(product.videoList || []).map((url, i) => `
+                              ${(product.videoList || []).map((url) => `
                               <div class="desc-video-item" data-url="${url}">
                                 <video src="${url}" muted></video>
                                 <button class="video-delete-btn" onclick="removeDescVideo(this)">&times;</button>
                               </div>`).join('')}
                             </div>
                           </div>
-                          <div class="upload-video-container-footer"></div>
+                          <input class="jx-upload__input" id="descVideoFile" name="video" accept=".mp4,.mov" type="file" style="display:none;" onchange="handleDescVideoUpload(this)">
                         </div>
                       </div>
-                      <div class="hidden-video-upload">
-                        <input class="jx-upload__input" id="descVideoFile" name="video" accept=".mp4,.mov" type="file" style="display:none;" onchange="handleDescVideoUpload(this)">
-                      </div>
-                    </div>
-                  </div>
-
-                </div>
-                <div class="video-list" id="videoList"></div>
-              </div>
-            </div>
-
-            <!-- 其他信息 -->
-            <div class="edit-panel" data-panel="other" id="section-other">
-              <div class="edit-panel-box">
-
-              <!-- 付费推广 -->
-              <div class="jx-form-item asterisk-left jx-form-item--label-top">
-                <div class="jx-form-item__label"><span>付费推广</span></div>
-                <div class="jx-form-item__content">
-                  <div>
-                    <label class="jx-checkbox jx-checkbox--small reviews-promo-operation pro-checkbox">
-                      <span class="jx-checkbox__input">
-                        <input class="jx-checkbox__original" type="checkbox" id="editPointsForReviews" ${product.pointsForReviews === 'enable' ? 'checked' : ''} true-value="enable" false-value="disable" onchange="this.value=this.checked?'enable':'disable'">
-                        <span class="jx-checkbox__inner"></span>
-                      </span>
-                      <span class="jx-checkbox__label">积分评价</span>
-                    </label>
-                    <div class="promo-operation-tips">
-                      <div class="promo-operation-tips-item">勾选后，商家可在 "Ozon 商家后台 — 商品 — 积分评价" 页面设置 "留评获分" 活动。买家提交此产品的评价后能获得积分，这一方式有助于提升店铺购买转化率，</div>
-                      <div class="promo-operation-tips-item"><span class="color-warning">积分产生的费用需要卖家承担。</span><a class="jx-link jx-link--primary" href="https://docs.ozon.ru/global/zh-hans/promotion/feedback/customer-reviews/points-for-reviews/start-reviews-for-points/?country=CN" target="_blank">查看官方说明</a></div>
-                      <div class="promo-operation-tips-item">提示：由于Ozon接口限制，若产品发布到Ozon商家后台时审核失败，积分评价会默认关闭。若要开启请前往Ozon商家后台编辑。</div>
                     </div>
                   </div>
                 </div>
               </div>
-              </div>
             </div>
 
-            <!-- 货源链接 -->
+            <!-- 5. 货源 -->
             <div class="edit-panel" data-panel="source" id="section-source">
               <div class="edit-panel-box">
-              <!-- 货源链接（多条动态表单） -->
-              <form class="source-form" onsubmit="return false">
-              <div class="jx-form-item asterisk-left jx-form-item--label-top">
-                <div class="jx-form-item__label"><span>货源链接</span></div>
-                <div class="jx-form-item__content">
-                  <div class="source-link-info-box" id="sourceLinksList">
-                    ${(product.sourceLinks || [{ remark: '', url: '' }]).map((sl, idx) => `
-                    <div class="jx-form-item asterisk-left jx-form-item--label-top pro-form-item source-link-row" sourceindex="${idx}" data-idx="${idx}">
-                      <div class="jx-form-item__content">
-                        <div class="pro-input-group source-input-group">
-                          <div class="jx-input jx-input--small pro-input source-remark-input">
-                            <div class="jx-input__wrapper">
-                              <input class="jx-input__inner" type="text" placeholder="备注" maxlength="30" value="${escapeAttr(sl.remark || '')}" data-idx="${idx}">
-                            </div>
-                          </div>
-                          <div class="jx-input jx-input--small pro-input source-url-input">
-                            <div class="jx-input__wrapper">
-                              <input class="jx-input__inner" type="text" placeholder="记录供货商链接，便于采购" value="${escapeAttr(sl.url || '')}" data-idx="${idx}">
-                            </div>
-                          </div>
-                        </div>
-                        <div class="jx-button-group pro-button-group source-link-actions">
-                          ${sl.url ? `<button type="button" class="jx-button jx-button--primary jx-button--small is-text pro-button" onclick="window.open('${sl.url}','_blank')">跳转</button>` : ''}
-                          ${sl.url ? `<button type="button" class="jx-button jx-button--primary jx-button--small is-text pro-button" onclick="navigator.clipboard.writeText('${sl.url}');Toast.show('已复制','success')">复制</button>` : ''}
-                          <button type="button" class="jx-button jx-button--primary jx-button--small is-text pro-button" onclick="addSourceLinkRow()">添加</button>
-                        </div>
-                        <button type="button" class="jx-button jx-button--primary jx-button--small is-text pro-button source-remove-btn" onclick="removeSourceLinkRow(${idx})" ${idx === 0 ? 'disabled' : ''}>删除</button>
-                      </div>
-                    </div>
-                    `).join('')}
+                <div class="edit-section-heading">
+                  <div class="edit-section-heading__icon">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>
+                  </div>
+                  <div>
+                    <h3>货源采购</h3>
+                    <span>1688 供货商链接、采购成本记录与同款比价</span>
+                  </div>
+                  <div class="heading-actions">
+                    <button type="button" class="btn btn-sm btn-outline-primary" onclick="addSourceLinkRow()">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>添加货源
+                    </button>
+                    <button type="button" class="btn btn-sm btn-ghost" onclick="open1688SearchForCurrent()">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>1688 找同款
+                    </button>
                   </div>
                 </div>
+
+                <div class="source-link-info-box" id="sourceLinksList">
+                  ${(product.sourceLinks || [{ remark: '', url: '' }]).map((sl, idx) => `
+                  <div class="source-link-row" data-idx="${idx}">
+                    <div class="source-link-input-group">
+                      <input class="modern-input source-remark-input" type="text" placeholder="供应商名称 / 货源备注" maxlength="30" value="${escapeAttr(sl.remark || '')}">
+                      <input class="modern-input source-url-input" type="text" placeholder="1688 货源链接 (https://detail.1688.com/...)" value="${escapeAttr(sl.url || '')}">
+                    </div>
+                    <div class="source-link-actions">
+                      ${sl.url ? `<button type="button" class="btn btn-sm btn-ghost" onclick="window.open('${escapeAttr(sl.url)}','_blank')">跳转 ↗</button>` : ''}
+                      ${sl.url ? `<button type="button" class="btn btn-sm btn-ghost" onclick="navigator.clipboard.writeText('${escapeAttr(sl.url)}');Toast.show('已复制链接','success')">复制</button>` : ''}
+                      <button type="button" class="btn btn-sm btn-ghost btn-danger" onclick="removeSourceLinkRow(${idx})" ${idx === 0 ? 'disabled' : ''}>删除</button>
+                    </div>
+                  </div>
+                  `).join('')}
+                </div>
               </div>
-              </form>
+            </div>
+
+            <!-- 6. 物流计价 -->
+            <div class="edit-panel" data-panel="logistics" id="section-logistics">
+              <div class="edit-panel-box">
+                <div class="edit-section-heading">
+                  <div class="edit-section-heading__icon">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="1" y="3" width="15" height="13"></rect><polygon points="16 8 20 8 23 11 23 16 16 16 16 8"></polygon><circle cx="5.5" cy="18.5" r="2.5"></circle><circle cx="18.5" cy="18.5" r="2.5"></circle></svg>
+                  </div>
+                  <div>
+                    <h3>物流计价</h3>
+                    <span>包裹重量尺寸与包装模式设置（影响尾程运费计价）</span>
+                  </div>
+                </div>
+
+                <div class="logistics-config-box">
+                  <div class="form-group-item">
+                    <label class="form-item-label"><span>包裹包装模式</span></label>
+                    <div class="pill-radio-group package-info-box">
+                      <label class="pill-radio${product.packageMode === 'spu' ? ' is-checked' : ''}">
+                        <input type="radio" name="packageMode" value="spu" ${product.packageMode === 'spu' ? 'checked' : ''} onchange="updatePackageMode(this)">
+                        <span>按 SPU 设置 (全规格统一重量尺寸)</span>
+                      </label>
+                      <label class="pill-radio${(!product.packageMode || product.packageMode === 'sku') ? ' is-checked' : ''}">
+                        <input type="radio" name="packageMode" value="sku" ${(!product.packageMode || product.packageMode === 'sku') ? 'checked' : ''} onchange="updatePackageMode(this)">
+                        <span>按 SKU 设置 (每个规格独立填写)</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div class="dims-grid modern-dims-grid" id="spuDimsGrid" style="${(!product.packageMode || product.packageMode === 'sku') ? 'display:none;' : ''}">
+                    <div class="dim-card">
+                      <span class="dim-label">重量 (g) <span class="required-star">*</span></span>
+                      <input type="number" class="modern-input dim-input" id="editWeight" placeholder="0" value="${escapeAttr(product.weight ?? '')}" oninput="updateVolumeCalculation()">
+                    </div>
+                    <div class="dim-card">
+                      <span class="dim-label">长度 (mm) <span class="required-star">*</span></span>
+                      <input type="number" class="modern-input dim-input" id="editLength" placeholder="0" value="${escapeAttr(product.length ?? '')}" oninput="updateVolumeCalculation()">
+                    </div>
+                    <div class="dim-card">
+                      <span class="dim-label">宽度 (mm) <span class="required-star">*</span></span>
+                      <input type="number" class="modern-input dim-input" id="editWidth" placeholder="0" value="${escapeAttr(product.width ?? '')}" oninput="updateVolumeCalculation()">
+                    </div>
+                    <div class="dim-card">
+                      <span class="dim-label">高度 (mm) <span class="required-star">*</span></span>
+                      <input type="number" class="modern-input dim-input" id="editHeight" placeholder="0" value="${escapeAttr(product.height ?? '')}" oninput="updateVolumeCalculation()">
+                    </div>
+                  </div>
+
+                  <div id="skuDimsHint" class="sku-dims-hint-box" style="display:${(!product.packageMode || product.packageMode === 'sku') ? 'block' : 'none'};">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>
+                    <span>按 SKU 设置模式下，每个变体的重量和尺寸已在上方「SKU 规格」明细表格中独立维护。</span>
+                  </div>
+
+                  <div class="volume-calc" id="volumeCalc"></div>
+                </div>
               </div>
             </div>
 
@@ -1206,10 +1215,11 @@ async function editProduct(id, opts = {}) {
     footer: [
       { text: '取消', class: 'btn-ghost' },
       { text: '一键翻译', class: 'btn-secondary', onClick: () => oneClickTranslate(product) },
+      { text: '保存待上架', class: 'btn-outline-primary', onClick: () => saveProductAsPending(product) },
       ...(opts.editorMode === 'online'
         ? [{ text: '更新到 Ozon', class: 'btn-primary', onClick: () => saveOnlineEditorProduct(product, id) }]
         : [
-            { text: '保存并发布', class: 'btn-primary', onClick: () => saveAndPublish(product, id) },
+            { text: '提交上架', class: 'btn-primary', onClick: () => saveAndPublish(product, id) },
             { text: '保存修改', class: 'btn-ghost', onClick: () => saveProductData(product) },
           ]),
     ],
@@ -1294,6 +1304,10 @@ function _captureEditFormSnapshot(product) {
   };
   return JSON.stringify({
     title: get('editTitle'),
+    sku: get('editSkuInput'),
+    group: get('editGroupInput'),
+    price: get('editPriceInput'),
+    stock: get('editStockInput'),
     desc: document.querySelector('#annotationAttr .attr-field')?.value || '',
     mergeCode: document.querySelector('#modelAttr .attr-field')?.value || '',
     vat: getVatValue ? getVatValue() : null,
@@ -1306,8 +1320,8 @@ function _captureEditFormSnapshot(product) {
     coverVideoUrl: get('editCoverVideoUrl'),
     descVideos: Array.from(document.querySelectorAll('.desc-video-item')).map(i => i.getAttribute('data-url') || ''),
     sourceLinks: getList('#sourceLinksList .source-link-row', row => ({
-      remark: row.querySelector('.source-remark-input input')?.value || '',
-      url: row.querySelector('.source-url-input input')?.value || '',
+      remark: (row.querySelector('.source-remark-input input') || row.querySelector('.source-remark-input'))?.value || '',
+      url: (row.querySelector('.source-url-input input') || row.querySelector('.source-url-input'))?.value || '',
     })),
     skuAttrs: JSON.stringify(window._skuAttrs || []),
     selectedCategory: JSON.stringify(window._selectedCategory || null),
@@ -1366,7 +1380,58 @@ async function switchEditProduct(id) {
 function updateTitleCount() {
   const el = document.getElementById('editTitle');
   const count = document.getElementById('titleCount');
-  if (el && count) count.textContent = `${el.value.length} / 200`;
+  if (el && count) count.textContent = `${el.value.length} / 255`;
+}
+
+/** 顶部摘要卡片实时同步 */
+function syncSummaryLive() {
+  const title = document.getElementById('editTitle')?.value;
+  const price = document.getElementById('editPriceInput')?.value;
+  const stock = document.getElementById('editStockInput')?.value;
+  const sumTitle = document.querySelector('.summary-title');
+  if (sumTitle && title !== undefined) sumTitle.textContent = title || '未命名商品';
+  const priceVal = document.querySelector('.summary-stat-item .price-val');
+  if (priceVal && price) priceVal.textContent = '¥' + Number(price).toFixed(2);
+  const stockVal = document.querySelector('.summary-stat-item .stock-val');
+  if (stockVal && stock !== undefined && stock !== '') stockVal.textContent = stock;
+}
+
+/** 实时计算包裹体积与体积重 */
+function updateVolumeCalculation() {
+  const w = parseFloat(document.getElementById('editWeight')?.value) || 0;
+  const l = parseFloat(document.getElementById('editLength')?.value) || 0;
+  const wi = parseFloat(document.getElementById('editWidth')?.value) || 0;
+  const h = parseFloat(document.getElementById('editHeight')?.value) || 0;
+  const calcEl = document.getElementById('volumeCalc');
+  if (!calcEl) return;
+  if (l > 0 && wi > 0 && h > 0) {
+    const volumeL = (l * wi * h) / 1000000;
+    const volWeightKg = (l * wi * h) / 6000000;
+    calcEl.innerHTML = `<span><strong>包裹体积预估：</strong>${volumeL.toFixed(3)} L (${l}×${wi}×${h} mm) · <strong>体积重量：</strong>${volWeightKg.toFixed(2)} kg ${w > 0 ? `· <strong>实际重量：</strong>${(w / 1000).toFixed(2)} kg` : ''}</span>`;
+  } else {
+    calcEl.innerHTML = `<span style="color:#94a3b8;">填写长宽高后将自动计算包裹体积 (L) 与体积重量 (kg)</span>`;
+  }
+}
+
+/** 1688搜同款快捷跳转 */
+function open1688SearchForCurrent() {
+  const product = window._editingProduct;
+  if (!product) return;
+  if (product.sourceLink && product.sourceLink.startsWith('http')) {
+    window.open(product.sourceLink, '_blank');
+  } else if (product.sourceId) {
+    window.open(`https://detail.1688.com/offer/${product.sourceId}.html`, '_blank');
+  } else {
+    const keyword = product.title || '';
+    window.open(`https://search.1688.com/kq/-6C.htm?keywords=${encodeURIComponent(keyword)}`, '_blank');
+  }
+}
+
+/** 保存待上架（设置状态为未发布并保存草稿） */
+async function saveProductAsPending(product) {
+  product.status = 'unpublished';
+  product.publishStatus = 'pending';
+  return saveProductData(product);
 }
 
 /** 首字母大写 */
@@ -1375,6 +1440,7 @@ function toUpperCaseFirst() {
   if (!el) return;
   el.value = el.value.replace(/\b\w/g, c => c.toUpperCase());
   updateTitleCount();
+  syncSummaryLive();
 }
 
 /** 包裹模式切换：按SPU/按SKU */
@@ -1383,20 +1449,21 @@ function updatePackageMode(el) {
   const dimsGrid = document.getElementById('spuDimsGrid');
   const skuHint = document.getElementById('skuDimsHint');
   // 更新radio样式
-  const group = el.closest('.jx-radio-group');
+  const group = el.closest('.pill-radio-group') || el.closest('.jx-radio-group');
   if (group) {
-    group.querySelectorAll('.jx-radio').forEach(r => {
+    group.querySelectorAll('.pill-radio, .jx-radio').forEach(r => {
       r.classList.remove('is-checked');
       r.querySelector('.jx-radio__input')?.classList.remove('is-checked');
     });
-    const checkedLabel = el.closest('.jx-radio');
+    const checkedLabel = el.closest('.pill-radio') || el.closest('.jx-radio');
     if (checkedLabel) {
       checkedLabel.classList.add('is-checked');
       checkedLabel.querySelector('.jx-radio__input')?.classList.add('is-checked');
     }
   }
-  if (dimsGrid) dimsGrid.style.display = mode === 'sku' ? 'none' : '';
-  if (skuHint) skuHint.style.display = mode === 'sku' ? 'block' : 'none';
+  if (dimsGrid) dimsGrid.style.display = mode === 'sku' ? 'none' : 'grid';
+  if (skuHint) skuHint.style.display = mode === 'sku' ? 'flex' : 'none';
+  updateVolumeCalculation();
 }
 
 /** AI生成字段内容 */
@@ -1416,7 +1483,10 @@ async function aiGenerateField(field) {
         : document.querySelector('#annotationAttr .attr-field');
       if (target) {
         target.value = res.data.text;
-        if (field === 'title') updateTitleCount();
+        if (field === 'title') {
+          updateTitleCount();
+          syncSummaryLive();
+        }
       }
       Toast.show('AI生成完成', 'success');
     } else {
@@ -1433,29 +1503,18 @@ function addSourceLinkRow(remark = '', url = '') {
   if (!list) return;
   const idx = list.querySelectorAll('.source-link-row').length;
   const row = document.createElement('div');
-  row.className = 'jx-form-item asterisk-left jx-form-item--label-top pro-form-item source-link-row';
+  row.className = 'source-link-row';
   row.setAttribute('sourceindex', idx);
   row.dataset.idx = idx;
   row.innerHTML = `
-    <div class="jx-form-item__content">
-      <div class="pro-input-group source-input-group">
-        <div class="jx-input jx-input--small pro-input source-remark-input">
-          <div class="jx-input__wrapper">
-            <input class="jx-input__inner" type="text" placeholder="备注" maxlength="30" data-idx="${idx}" value="${escapeAttr(remark)}">
-          </div>
-        </div>
-        <div class="jx-input jx-input--small pro-input source-url-input">
-          <div class="jx-input__wrapper">
-            <input class="jx-input__inner" type="text" placeholder="记录供货商链接，便于采购" data-idx="${idx}" value="${escapeAttr(url)}">
-          </div>
-        </div>
-      </div>
-      <div class="jx-button-group pro-button-group source-link-actions">
-        ${url ? `<button type="button" class="jx-button jx-button--primary jx-button--small is-text pro-button" onclick="window.open('${escapeAttr(url)}','_blank')">跳转</button>` : ''}
-        ${url ? `<button type="button" class="jx-button jx-button--primary jx-button--small is-text pro-button" onclick="navigator.clipboard.writeText('${escapeAttr(url)}');Toast.show('已复制','success')">复制</button>` : ''}
-        <button type="button" class="jx-button jx-button--primary jx-button--small is-text pro-button" onclick="addSourceLinkRow()">添加</button>
-      </div>
-      <button type="button" class="jx-button jx-button--primary jx-button--small is-text pro-button source-remove-btn" onclick="removeSourceLinkRow(${idx})">删除</button>
+    <div class="source-link-input-group">
+      <input class="modern-input source-remark-input" type="text" placeholder="供应商名称 / 货源备注" maxlength="30" data-idx="${idx}" value="${escapeAttr(remark)}">
+      <input class="modern-input source-url-input" type="text" placeholder="1688 货源链接 (https://detail.1688.com/...)" data-idx="${idx}" value="${escapeAttr(url)}">
+    </div>
+    <div class="source-link-actions">
+      ${url ? `<button type="button" class="btn btn-sm btn-ghost" onclick="window.open('${escapeAttr(url)}','_blank')">跳转 ↗</button>` : ''}
+      ${url ? `<button type="button" class="btn btn-sm btn-ghost" onclick="navigator.clipboard.writeText('${escapeAttr(url)}');Toast.show('已复制链接','success')">复制</button>` : ''}
+      <button type="button" class="btn btn-sm btn-ghost btn-danger source-remove-btn" onclick="removeSourceLinkRow(${idx})" ${idx === 0 ? 'disabled' : ''}>删除</button>
     </div>
   `;
   list.appendChild(row);
@@ -1466,12 +1525,18 @@ function removeSourceLinkRow(idx) {
   const list = document.getElementById('sourceLinksList');
   if (!list) return;
   const rows = list.querySelectorAll('.source-link-row');
-  if (rows.length <= 1) return;
+  if (rows.length <= 1) {
+    rows[0]?.querySelectorAll('input').forEach(inp => inp.value = '');
+    return;
+  }
   rows[idx]?.remove();
   // 重新编号
   list.querySelectorAll('.source-link-row').forEach((row, i) => {
     row.dataset.idx = i;
+    row.setAttribute('sourceindex', i);
     row.querySelectorAll('input').forEach(inp => inp.dataset.idx = i);
+    const delBtn = row.querySelector('.source-remove-btn');
+    if (delBtn) delBtn.setAttribute('onclick', `removeSourceLinkRow(${i})`);
   });
 }
 
@@ -1480,7 +1545,7 @@ function scrollToSection(section) {
   const el = document.getElementById('section-' + section);
   const content = document.getElementById('editContent');
   if (el && content) {
-    content.scrollTo({ top: el.offsetTop - 8, behavior: 'smooth' });
+    content.scrollTo({ top: el.offsetTop - 12, behavior: 'smooth' });
   }
 }
 
@@ -1494,7 +1559,7 @@ function updateActiveAnchor() {
   let activeSection = 'basic';
 
   document.querySelectorAll('.edit-panel[data-panel]').forEach(panel => {
-    if (panel.offsetTop - 20 <= scrollTop) {
+    if (panel.offsetTop - 40 <= scrollTop) {
       activeSection = panel.dataset.panel;
     }
   });
@@ -1528,17 +1593,54 @@ function initScrollTabs() {
   setTimeout(() => updateActiveAnchor(), 100);
 }
 
-
-/** 一键翻译 - 翻译标题和描述 */
-function oneClickTranslate(product) {
-  Toast.show('翻译功能未接入真实 AI 接口，已停止模拟生成', 'warning');
+/** 一键翻译 - 翻译标题和描述为适合 Ozon 的俄文 */
+async function oneClickTranslate(product) {
+  const titleEl = document.getElementById('editTitle');
+  const title = titleEl?.value?.trim() || product?.title || '';
+  const descEl = document.querySelector('#annotationAttr .attr-field');
+  const desc = descEl?.value?.trim() || product?.description || '';
+  if (!title && !desc) {
+    Toast.show('没有需要翻译的标题或描述', 'info');
+    return;
+  }
+  Toast.show('正在一键翻译为标准俄文...', 'info');
+  try {
+    const prompt = `请将以下电商商品信息翻译为适合俄罗斯 Ozon 平台的标准电商俄语，保持品牌名与规格参数准确：\n中文标题：${title}\n中文描述：${desc}\n请严格以 JSON 格式输出：{"title":"俄文标题","description":"俄文描述"}`;
+    const res = await Api.aiGenerate({ prompt });
+    let text = res?.data?.text || '';
+    let parsed = null;
+    try {
+      const m = text.match(/\{[\s\S]*\}/);
+      if (m) parsed = JSON.parse(m[0]);
+    } catch (_) {}
+    if (parsed && (parsed.title || parsed.description)) {
+      if (parsed.title && titleEl) {
+        titleEl.value = parsed.title;
+        updateTitleCount();
+        syncSummaryLive();
+      }
+      if (parsed.description && descEl) {
+        descEl.value = parsed.description;
+      }
+      Toast.show('翻译完成并已回填', 'success');
+    } else if (text && titleEl) {
+      titleEl.value = text.slice(0, 255);
+      updateTitleCount();
+      syncSummaryLive();
+      Toast.show('标题翻译完成', 'success');
+    } else {
+      Toast.show('翻译接口未返回有效内容', 'warning');
+    }
+  } catch (e) {
+    Toast.show('翻译异常：' + (e.message || '请检查AI服务'), 'error');
+  }
 }
 
 /** VAT单选切换 */
 function updateVatRadio(radio) {
-  const group = radio.closest('.jx-radio-group');
+  const group = radio.closest('.pill-radio-group') || radio.closest('.jx-radio-group');
   if (!group) return;
-  group.querySelectorAll('.jx-radio').forEach(label => {
+  group.querySelectorAll('.pill-radio, .jx-radio').forEach(label => {
     const input = label.querySelector('input');
     const isChecked = input && input.checked;
     label.classList.toggle('is-checked', isChecked);
@@ -4337,6 +4439,33 @@ function collectEditFormToProduct(product, opts = {}) {
   product.description = document.querySelector('#annotationAttr .attr-field')?.value || '';
   product.mergeCode = document.querySelector('#modelAttr .attr-field')?.value || '';
   product.vatRate = getVatValue();
+
+  // 同步基本信息区表单字段：货号/分组/售价/库存
+  const skuInput = document.getElementById('editSkuInput');
+  if (skuInput && skuInput.value.trim()) {
+    product.sku = skuInput.value.trim();
+    product.offerId = product.sku;
+    product.offer_id = product.sku;
+  }
+  const groupInput = document.getElementById('editGroupInput');
+  if (groupInput) {
+    product.group = groupInput.value.trim();
+  }
+  const priceInput = document.getElementById('editPriceInput');
+  if (priceInput && priceInput.value !== '') {
+    const p = parseFloat(priceInput.value);
+    if (!isNaN(p) && p > 0) {
+      product.price = p;
+    }
+  }
+  const stockInput = document.getElementById('editStockInput');
+  if (stockInput && stockInput.value !== '') {
+    const s = parseInt(stockInput.value, 10);
+    if (!isNaN(s) && s >= 0) {
+      product.stock = s;
+    }
+  }
+
   // 重量尺寸：用 null 区分"未填写"与"0"，便于发布时校验
   const parseDim = (id) => {
     const v = document.getElementById(id)?.value;
@@ -4377,8 +4506,8 @@ function collectEditFormToProduct(product, opts = {}) {
   // 多条货源链接
   const sourceLinks = [];
   document.querySelectorAll('#sourceLinksList .source-link-row').forEach(row => {
-    const remark = row.querySelector('.source-remark-input input')?.value || '';
-    const url = row.querySelector('.source-url-input input')?.value || '';
+    const remark = (row.querySelector('.source-remark-input input') || row.querySelector('.source-remark-input'))?.value || '';
+    const url = (row.querySelector('.source-url-input input') || row.querySelector('.source-url-input'))?.value || '';
     if (remark || url) sourceLinks.push({ remark, url });
   });
   product.sourceLinks = sourceLinks;

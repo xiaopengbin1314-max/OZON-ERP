@@ -654,6 +654,8 @@ def _asset_to_catalog_payload(session, asset, source=None, enriched=None, all_so
     category_text = str((enriched and enriched.get("categoryPath")) or asset.category or "")
     characteristics = list((enriched and enriched.get("characteristics")) or [])
 
+    # 质检数据是物流尺寸的唯一来源：优先 Ozon/质检尺寸，其次才使用已核验的
+    # 货源包装数据；买家详情补全引擎不负责猜测重量和尺寸，找不到就留空。
     w_g = num(dims.get("weight_g")) or num(pack.get("weight_g")) or None
     l_mm = num(dims.get("length_mm")) or num(pack.get("length_mm")) or None
     w_mm = num(dims.get("width_mm")) or num(pack.get("width_mm")) or None
@@ -722,7 +724,7 @@ def _asset_to_catalog_payload(session, asset, source=None, enriched=None, all_so
     }
 
 
-def assets_to_catalog(session, ids, *, enrich: bool = True, platform: str = "ozon"):
+def assets_to_catalog(session, ids, *, enrich: bool = True, platform: str = "ozon", enriched_by_sku=None):
     """资产 → 采集箱（生成/合并商品草稿，可自动调用补全引擎拉取大图池、描述和标签）。"""
     from ..catalog import service as catalog_service
 
@@ -730,8 +732,8 @@ def assets_to_catalog(session, ids, *, enrich: bool = True, platform: str = "ozo
         return {"converted": 0, "skipped": 0, "products": []}
     assets = session.scalars(select(SelectionAsset).where(SelectionAsset.id.in_(ids))).all()
 
-    enriched_by_sku: dict[str, dict[str, Any]] = {}
-    if enrich:
+    enriched_by_sku = dict(enriched_by_sku or {})
+    if enrich and not enriched_by_sku:
         try:
             from ...shared.ozon_enricher import batch_fetch_product_details
             skus = [str(a.competitor_sku).strip() for a in assets if str(a.competitor_sku or "").strip()]
@@ -778,6 +780,47 @@ def assets_to_catalog(session, ids, *, enrich: bool = True, platform: str = "ozo
         })
     session.flush()
     return {"converted": len(products), "skipped": skipped, "products": products}
+
+
+def submit_assets_to_catalog(ids, *, enrich: bool = True, platform: str = "ozon"):
+    """后台执行批量导入，HTTP 接口立即返回 jobId，避免大批量补全超时。"""
+    from ...core.database import session_scope
+    from ...core.jobs import jobs
+
+    selected_ids = list(dict.fromkeys(str(item) for item in (ids or []) if str(item).strip()))
+    if not selected_ids:
+        return {"status": "completed", "result": {"converted": 0, "skipped": 0, "products": []}}
+
+    def worker(report_progress):
+        # 读取 SKU 后释放数据库连接，再执行可能较慢的浏览器抓取。
+        from .models import SelectionAsset
+        from sqlalchemy import select
+
+        with session_scope() as read_session:
+            rows = read_session.scalars(select(SelectionAsset).where(SelectionAsset.id.in_(selected_ids))).all()
+            skus = [str(row.competitor_sku).strip() for row in rows if str(row.competitor_sku or "").strip()]
+
+        enriched_by_sku = {}
+        if enrich and skus:
+            report_progress(0, len(selected_ids), {"stage": "enriching", "message": f"正在补全 {len(skus)} 个商品详情"})
+            try:
+                from ...shared.ozon_enricher import batch_fetch_product_details
+                enriched_by_sku = batch_fetch_product_details(skus)
+            except Exception as exc:  # 单次抓取故障回退资产底稿导入
+                import logging
+                logging.getLogger("erp.selection").warning("[assets_to_catalog_job] 补全引擎异常（降级回退）: %s", exc)
+
+        # 导入阶段用新的短事务会话，不在外部网络/浏览器等待期间占用 DB 连接。
+        with session_scope() as worker_session:
+            result = assets_to_catalog(
+                worker_session, selected_ids, enrich=False, platform=platform,
+                enriched_by_sku=enriched_by_sku,
+            )
+        report_progress(len(selected_ids), len(selected_ids), result)
+        return result
+
+    job = jobs.submit("selection", f"导入 {len(selected_ids)} 款商品至采集箱", worker)
+    return {"status": job["status"], "jobId": job["id"], "total": len(selected_ids)}
 
 
 def assets_publish(session, ids, *, store_id=None, warehouse_id=None, stock=None, publisher="",

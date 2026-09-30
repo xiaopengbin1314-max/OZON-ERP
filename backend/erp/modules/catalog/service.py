@@ -244,6 +244,7 @@ def _merge_existing(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[
     user_fields = {"title", "description", "images", "detailImages", "weight", "length", "width", "height", "price", "oldPrice", "sourcePrice", "brand", "attributes", "skuAttrs", "skus", "videos", "coverVideoUrl", "sourceLinks"}
     refresh = {"skuList", "variants", "category", "categoryPath", "sourceLink", "sourceName", "descriptionCategoryId", "typeId", "currency", "currencyCode", "richContent", "contentType", "scannerVersion", "variantDetailCoverage"}
     list_fields = {"images", "detailImages", "videos", "videoList", "attributes", "skuAttrs", "skus", "rows", "sourceLinks"}
+    dimension_fields = {"weight", "weightValue", "weightUnit", "dimensions", "width", "height", "length"}
     is_selection_import = incoming.get("scanVersion") == "selection-asset"
 
     for key, value in incoming.items():
@@ -262,7 +263,19 @@ def _merge_existing(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[
         elif key in refresh:
             if not normalize.is_empty_value(value): merged[key] = value
         elif key in user_fields:
-            if is_selection_import and key in ("price", "oldPrice", "sourcePrice", "sourceId", "sourceName", "sourceLink", "description", "richContent", "videos", "coverVideoUrl", "videoList", "tags", "hashtags", "weight", "weightValue", "weightUnit", "dimensions", "width", "height", "length"):
+            if is_selection_import and key in dimension_fields:
+                # 重量/尺寸属于质检物流数据：导入采集箱时只补空值，不覆盖已有的
+                # 人工或质检结果；dimensions 允许逐字段补齐，找不到的字段保持空。
+                if key == "dimensions" and isinstance(value, dict):
+                    current_dimensions = merged.get(key) if isinstance(merged.get(key), dict) else {}
+                    merged[key] = {
+                        **current_dimensions,
+                        **{name: item for name, item in value.items()
+                           if normalize.is_empty_value(current_dimensions.get(name)) and not normalize.is_empty_value(item)},
+                    }
+                elif normalize.is_empty_value(merged.get(key)) and not normalize.is_empty_value(value):
+                    merged[key] = value
+            elif is_selection_import and key in ("price", "oldPrice", "sourcePrice", "sourceId", "sourceName", "sourceLink", "description", "richContent", "videos", "coverVideoUrl", "videoList", "tags", "hashtags"):
                 if not normalize.is_empty_value(value): merged[key] = value
             elif normalize.is_empty_value(merged.get(key)) and not normalize.is_empty_value(value):
                 merged[key] = value

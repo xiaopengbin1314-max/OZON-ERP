@@ -21,7 +21,7 @@ interface Product {
   category: string; categoryPath?: string; price: number; currency: string
   store: string; sourcePrice: number | null; sourceId: string; sourceName: string; sourceLink: string
   assignee: string; claimedAt: string | null; createdAt: string; note: string
-  publishStatus: string | null; images: string[]
+  publishStatus: string | null; images: string[]; videos?: string[]; coverVideoUrl?: string
 }
 
 const TABS = [
@@ -238,7 +238,12 @@ onBeforeUnmount(() => {
             <td class="col-center"><input type="checkbox" :checked="selected.has(row.id)" :aria-label="`选择 ${row.sku}`" @change="toggle(row.id)" /></td>
             <td>
               <div class="product-cell">
-                <img v-if="row.images && row.images[0]" :src="row.images[0]" alt="" loading="lazy" referrerpolicy="no-referrer" />
+                <div class="thumb-wrapper">
+                  <img v-if="row.images && row.images[0]" :src="row.images[0]" alt="" loading="lazy" referrerpolicy="no-referrer" />
+                  <span v-if="row.videos && row.videos.length" class="video-badge" :title="`含 ${row.videos.length} 个视频`">
+                    ▶ 视频
+                  </span>
+                </div>
                 <div class="product-meta">
                   <div class="product-name" :title="row.title">{{ row.title }}</div>
                   <div class="product-sub">
@@ -318,7 +323,9 @@ td{overflow:hidden;text-overflow:ellipsis}
 .col-center{text-align:center}
 .col-right{text-align:right}
 .product-cell{display:flex;gap:10px;align-items:flex-start;overflow:visible}
-.product-cell img{width:54px;height:54px;object-fit:contain;border-radius:4px;background:#f5f7fa;flex-shrink:0}
+.thumb-wrapper{position:relative;width:54px;height:54px;flex-shrink:0}
+.thumb-wrapper img{width:100%;height:100%;object-fit:contain;border-radius:4px;background:#f5f7fa;display:block}
+.video-badge{position:absolute;bottom:2px;left:2px;right:2px;background:rgba(15,23,42,0.85);color:#fff;font-size:10px;line-height:14px;border-radius:2px;text-align:center;font-weight:600;padding:1px 2px;letter-spacing:-0.2px}
 .product-meta{min-width:0;display:flex;flex-direction:column;gap:4px}
 .product-name{font-weight:500;line-height:1.4;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .product-sub{font-size:12px;color:#8492a6;display:flex;align-items:center;gap:6px;flex-wrap:wrap}

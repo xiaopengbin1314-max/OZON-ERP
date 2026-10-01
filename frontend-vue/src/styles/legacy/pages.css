@@ -2133,8 +2133,54 @@
 .upload-video-box .video-wrap:hover .video-delete-btn {
   display: flex;
 }
-.desc-upload-box {
-  margin-top: 8px;
+.video-player-container {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+.video-link-preview-btn {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  background: rgba(15, 23, 42, 0.75);
+  color: #fff !important;
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  text-decoration: none;
+  font-weight: 500;
+  backdrop-filter: blur(4px);
+  transition: background 0.15s;
+  z-index: 3;
+}
+.video-link-preview-btn:hover {
+  background: #6366f1;
+}
+.desc-video-link-tag {
+  position: absolute;
+  bottom: 4px;
+  left: 4px;
+  background: rgba(15, 23, 42, 0.75);
+  color: #fff !important;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  text-decoration: none;
+  font-weight: 500;
+  z-index: 3;
+}
+.desc-video-link-tag:hover {
+  background: #6366f1;
+}
+.upload-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 100%;
+  color: #94a3b8;
+  font-size: 12px;
 }
 
 /* 描述视频列表（在 upload-video-right 内） */

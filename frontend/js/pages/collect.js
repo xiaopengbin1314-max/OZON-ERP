@@ -1057,8 +1057,12 @@ async function editProduct(id, opts = {}) {
                         <input type="hidden" id="editCoverVideoUrl" value="${escapeAttr(product.coverVideoUrl || '')}">
                         <div class="video-wrap add-video-box ${product.coverVideoUrl ? 'has-video' : ''}" id="coverVideoWrap" onclick="document.getElementById('coverVideoFile').click()">
                           ${product.coverVideoUrl
-                            ? `<video src="${escapeAttr(product.coverVideoUrl)}" muted></video><button class="video-delete-btn" onclick="event.stopPropagation();clearCoverVideo(event)">&times;</button>`
-                            : `<i data-lucide="plus" style="width:24px;height:24px;color:#bbb;"></i>`}
+                            ? `<div class="video-player-container">
+                                <video src="${escapeAttr(product.coverVideoUrl)}" preload="metadata" playsinline controls muted></video>
+                                <a href="${escapeAttr(product.coverVideoUrl)}" target="_blank" class="video-link-preview-btn" onclick="event.stopPropagation();" title="在新窗口打开原视频">↗ 原视频直链</a>
+                                <button class="video-delete-btn" onclick="event.stopPropagation();clearCoverVideo(event)">&times;</button>
+                              </div>`
+                            : `<div class="upload-placeholder"><i data-lucide="plus" style="width:24px;height:24px;color:#bbb;"></i><span>上传/添加封面视频</span></div>`}
                         </div>
                       </div>
                       <div class="upload-video-right"></div>
@@ -1081,7 +1085,8 @@ async function editProduct(id, opts = {}) {
                           <div class="upload-video-right" id="descVideoPreview">
                             ${(product.videoList || []).map((url, i) => `
                             <div class="desc-video-item" data-url="${url}">
-                              <video src="${url}" muted></video>
+                              <video src="${url}" preload="metadata" playsinline controls muted></video>
+                              <a href="${escapeAttr(url)}" target="_blank" class="desc-video-link-tag" onclick="event.stopPropagation();" title="在新窗口打开原视频">↗ 直链</a>
                               <button class="video-delete-btn" onclick="removeDescVideo(this)">&times;</button>
                             </div>`).join('')}
                           </div>

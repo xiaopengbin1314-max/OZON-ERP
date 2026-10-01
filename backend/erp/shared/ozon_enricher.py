@@ -96,23 +96,49 @@ _PAGE_PARSE_SCRIPT = r"""
   }
   out.images = [...new Set(out.images)];
 
-  // 2. 视频直链与视频封面 (webListPhotos / webGallery)
+  // 2. 视频直链与视频封面 (卖家官方 webGallery 优先，买家评价 webListPhotos 为补充)
+  const sellerVideos = [];
+  const sellerCovers = [];
+  const buyerVideos = [];
+  const buyerCovers = [];
+
   for (const k of keys) {
     const base = k.split('-')[0];
-    if (base === 'webListPhotos' || base === 'webGallery') {
+    if (base === 'webGallery') {
+      const g = tp(allWs[k]);
+      if (g) {
+        if (Array.isArray(g.videos)) {
+          for (const v of g.videos) {
+            const vUrl = (v && (typeof v === 'string' ? v : (v.url || v.videoUrl || v.src))) || '';
+            const cUrl = (v && typeof v === 'object' && (v.coverUrl || v.previewUrl)) || g.videoCover || '';
+            if (vUrl) {
+              sellerVideos.push(vUrl.startsWith('//') ? 'https:' + vUrl : vUrl);
+              if (cUrl) sellerCovers.push(cUrl.startsWith('//') ? 'https:' + cUrl : cUrl);
+            }
+          }
+        }
+        if (g.videoCover) {
+          const c = g.videoCover.startsWith('//') ? 'https:' + g.videoCover : g.videoCover;
+          sellerCovers.push(c);
+        }
+      }
+    } else if (base === 'webListPhotos') {
       const lp = tp(allWs[k]);
       if (lp && Array.isArray(lp.mediaContent)) {
         for (const m of lp.mediaContent) {
-          if (m.type === 'VIDEO' && m.videoUrl) {
-            out.videos.push(m.videoUrl);
-            if (m.previewUrl || m.coverUrl) out.videoCovers.push(m.previewUrl || m.coverUrl);
+          if (m && m.type === 'VIDEO' && m.videoUrl) {
+            const vUrl = m.videoUrl.startsWith('//') ? 'https:' + m.videoUrl : m.videoUrl;
+            const cUrl = m.previewUrl || m.coverUrl || '';
+            buyerVideos.push(vUrl);
+            if (cUrl) buyerCovers.push(cUrl.startsWith('//') ? 'https:' + cUrl : cUrl);
           }
         }
       }
     }
   }
-  out.videos = [...new Set(out.videos)];
-  out.videoCovers = [...new Set(out.videoCovers)];
+  // 卖家视频排在最前面（第1条作为主封面视频），买家优质视频作为后续描述视频补充
+  out.videos = [...new Set([...sellerVideos, ...buyerVideos])];
+  out.videoCovers = [...new Set([...sellerCovers, ...buyerCovers])];
 
   // 3. 官方完整标题与屋顶标题 (webProductHeading / breadCrumbs)
   for (const k of keys) {
@@ -371,10 +397,23 @@ def batch_fetch_product_details(skus: list[str], timeout_sec: int = 60) -> dict[
                         }} catch (e) {{}}
 
                         const enc2 = encodeURIComponent('/product/' + sku + '/?layout_container=pdpPage2column&layout_page_index=2');
-                        try {{
-                            r2 = await fetch('/api/entrypoint-api.bx/page/json/v2?url=' + enc2, {{headers}});
+                        try {
+                            r2 = await fetch('/api/entrypoint-api.bx/page/json/v2?url=' + enc2, {headers});
                             j2 = await r2.json();
-                        }} catch (e) {{}}
+                        } catch (e) {}
+
+                        // 当 fetch 接口被 WAF 阻断或未返回有效数据时，直接从当前 DOM 的 state-* 节点提取 widgetStates 保底
+                        if (!j1 || !j1.widgetStates || !Object.keys(j1.widgetStates).length) {
+                            const domWs = {};
+                            document.querySelectorAll('[id^="state-"]').forEach(el => {
+                                const id = el.id.replace(/^state-/, '').replace(/-default-\\d+$/, '');
+                                const raw = el.getAttribute('data-state') || el.innerText;
+                                if (raw) {
+                                    try { domWs[id] = JSON.parse(raw); } catch(e) { domWs[id] = raw; }
+                                }
+                            });
+                            j1 = { widgetStates: domWs };
+                        }
 
                         const parser = {_PAGE_PARSE_SCRIPT};
                         const parsed = parser(j1, j2) || {{}};

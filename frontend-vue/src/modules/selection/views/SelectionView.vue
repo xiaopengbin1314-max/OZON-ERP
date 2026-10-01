@@ -136,6 +136,7 @@ function listing(row: Asset) {
   if (row.listing_success_count > 0) return { label: '已上架', color: 'green' }
   if (row.listing_pending_count > 0) return { label: '上架中', color: 'blue' }
   if (row.listing_total_count > 0 && row.listing_success_count === 0 && row.listing_pending_count === 0) return { label: '上架失败', color: 'red' }
+  if (row.catalog_status === 'failed') return { label: '补全失败/待重试', color: 'red' }
   if (row.catalog_status === 'ozon') return { label: '已导入Ozon采集箱', color: 'purple' }
   if (row.catalog_status === 'amazon') return { label: '已导入亚马逊采集箱', color: 'orange' }
   if (row.catalog_status) return { label: `已导入${row.catalog_status}采集箱`, color: 'purple' }
@@ -658,6 +659,7 @@ onBeforeUnmount(() => window.removeEventListener('resize', syncHeight))
       <h1>智选商品</h1>
       <div class="heading-actions">
         <button class="button primary" :disabled="busy" @click="openWorkbench"><ShieldCheck :size="15" />核验货源</button>
+        <button class="button" :disabled="busy || !selected.size" title="批量将已选货源标记为确认" @click="batchVerify('confirmed')">批量确认</button>
         <button class="button" @click="listingHandled"><UploadCloud :size="15" />上架至 Ozon</button>
         <button class="button" :disabled="importingToCatalog || !selected.size" @click="importSelectedToCatalog"><FolderInput :size="15" />{{ importingToCatalog ? '补全导入中…' : '导入采集箱' }}</button>
         <button class="button" :disabled="deleting || !selected.size" @click="removeSelected"><Trash2 :size="15" />删除</button>
@@ -687,7 +689,7 @@ onBeforeUnmount(() => window.removeEventListener('resize', syncHeight))
       <button class="button primary" type="submit">搜索</button>
       <button class="button" type="button" @click="reset">重置</button>
       <button class="button" type="button" :class="{ active: showAdvanced }" @click="showAdvanced = !showAdvanced"><SlidersHorizontal :size="15" />高级筛选<span v-if="activeFilterCount" class="filter-count">{{ activeFilterCount }}</span></button>
-      <span class="result-total">共 {{ total }} 条商品</span>
+      <span class="result-total">共 {{ total }} 条商品<span v-if="selected.size" class="selected-hint"> · 已选 {{ selected.size }} 项</span></span>
     </form>
     <div v-if="showAdvanced" class="advanced">
       <label>核验状态<select v-model="filters.verify_status" @change="apply"><option value="">全部</option><option v-for="item in statuses.verify_status" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
@@ -702,16 +704,6 @@ onBeforeUnmount(() => window.removeEventListener('resize', syncHeight))
       <label>排序<select v-model="filters.sort" @change="apply"><option v-for="item in sortOptions" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
       <label>只看收藏<select v-model="filters.favorite" @change="apply"><option value="">全部</option><option value="true">仅收藏</option></select></label>
       <div class="advanced-actions"><button class="button primary" type="button" @click="apply">应用筛选</button><button class="button" type="button" @click="reset">清空</button></div>
-    </div>
-
-    <div class="toolbar">
-      <span>共 <strong>{{ total }}</strong> 项资产 <span class="muted">· 已选本页 {{ selected.size }} 项</span></span>
-      <div class="batch">
-        <button class="button" :disabled="importingToCatalog || !selected.size" @click="importSelectedToCatalog"><FolderInput :size="13" />导入采集箱</button>
-        <button class="button" :disabled="busy || !selected.size" @click="batchVerify('confirmed')">批量确认</button>
-        <button class="button" :disabled="busy || !selected.size" @click="batchVerify('mismatch')">批量不匹配</button>
-        <button class="button" :disabled="busy || !selected.size" @click="batchVerify('unconfirmed')">批量未确认</button>
-      </div>
     </div>
 
     <div v-if="error" class="error" role="alert">{{ error }} <button @click="load()">重试</button></div>
@@ -753,7 +745,7 @@ onBeforeUnmount(() => window.removeEventListener('resize', syncHeight))
                 <div class="source-meta"><a v-if="row.selected_source" :href="row.selected_source.url" target="_blank" rel="noopener noreferrer" class="cell-link" :title="row.selected_source.title">{{ row.selected_source.offer_id }}</a><span v-else class="muted">未匹配</span><div class="source-price">¥ {{ money(row.selected_source?.price_cny ?? null) }}<span class="dim">{{ dimsCm(row.supplier_package) }} · {{ kg(row.supplier_package) }}</span></div></div>
               </div>
             </td>
-            <td class="center"><span class="tag" :class="listing(row).color">{{ listing(row).label }}</span></td>
+            <td class="center"><span class="tag" :class="listing(row).color" :title="row.listing_fail_reason || ''">{{ listing(row).label }}</span></td>
             <td class="center"><span class="tag" :class="inquiryColor(row.inquiry_status)">{{ row.inquiry_status }}</span></td>
             <td class="center"><span class="tag">{{ row.reply_status }}</span></td>
             <td class="center"><span class="tag" :class="row.selected_source ? row.selected_source.verify_status : 'unconfirmed'">{{ labels[row.selected_source?.verify_status ?? 'unconfirmed'] }}</span></td>
@@ -1052,8 +1044,9 @@ onBeforeUnmount(() => window.removeEventListener('resize', syncHeight))
 .selection-page{padding:0;color:#1f2d3d;background:#f5f7fa;height:100%;display:flex;flex-direction:column}
 .page-heading,.toolbar,footer,.pagination,.heading-actions,.batch{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .heading-actions,.batch{justify-content:flex-end}
-.page-heading{margin-bottom:14px;flex-shrink:0}
-h1{font-size:22px;font-weight:700;color:#1f2d3d}
+.page-heading{margin-bottom:14px;flex-shrink:0;display:flex;align-items:center;justify-content:space-between;gap:16px}
+h1{font-size:22px;font-weight:700;color:#1f2d3d;white-space:nowrap;margin:0;flex-shrink:0}
+.heading-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
 .page-heading p,.muted,small{color:#8492a6;font-size:12px}
 .button{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid #dcdfe6;background:white;border-radius:4px;padding:7px 14px;font-size:13px;color:#5a6a7d;cursor:pointer;white-space:nowrap}
 .button:hover:not(:disabled){color:#1a5fb4;border-color:#b9d4f5}
@@ -1073,6 +1066,7 @@ h1{font-size:22px;font-weight:700;color:#1f2d3d}
 .offer-hints span{color:#8492a6;font-size:12px}
 .filter-count{background:#1a73e8;color:white;border-radius:9px;font-size:11px;padding:0 6px;margin-left:4px}
 .result-total{margin-left:auto;color:#8492a6;font-size:13px}
+.selected-hint{color:#2563eb;font-weight:600;margin-left:4px}
 .advanced{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px 18px;background:white;border:1px solid #e4e8ee;border-radius:4px;padding:14px;margin-bottom:12px;flex-shrink:0}
 .advanced label{display:flex;flex-direction:column;gap:6px;font-size:12px;color:#8492a6}
 .advanced select,.advanced input{border:1px solid #dcdfe6;border-radius:4px;padding:6px 8px;font-size:13px;color:#1f2d3d;background:white}

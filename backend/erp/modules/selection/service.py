@@ -760,16 +760,33 @@ def assets_to_catalog(session, ids, *, enrich: bool = True, platform: str = "ozo
             source = all_sources[0]
 
         enr = enriched_by_sku.get(str(asset.competitor_sku or "").strip())
+
+        # 方案C默认规则：当开启 enrich 且详情未能有效补全（状态为 failed / error / no_browser / 空内容）时，
+        # 不盲目生成残缺草稿进采集箱，留在智选资产库供卖家重试或查看原因。
+        if enrich:
+            enr_status = (enr and enr.get("status")) or "empty"
+            has_media = bool(enr and (enr.get("images") or enr.get("videos") or enr.get("description")))
+            if not has_media or enr_status in ("failed", "error"):
+                skipped += 1
+                asset.catalog_status = "failed"
+                asset.listing_fail_reason = (enr and enr.get("error")) or "买家详情补全未就绪(缺少多媒体/描述)，留在资产库待重试"
+                continue
+
         payload = _asset_to_catalog_payload(session, asset, source, enriched=enr, all_sources=all_sources)
         if not payload["title"] or not payload["sku"]:
             skipped += 1
+            asset.catalog_status = "failed"
+            asset.listing_fail_reason = "缺少标题或SKU，无法生成采集箱商品"
             continue
         try:
             product, _existed = catalog_service.collect_product(session, payload)
             # 状态更新：标记资产已导入相应平台的采集箱！
             asset.catalog_status = platform
-        except Exception:  # noqa: BLE001 - 单条失败不阻断其余
+            asset.listing_fail_reason = None
+        except Exception as exc:  # noqa: BLE001 - 单条失败不阻断其余
             skipped += 1
+            asset.catalog_status = "failed"
+            asset.listing_fail_reason = f"采集箱入库异常: {exc}"
             continue
         products.append({
             "assetId": asset.id,

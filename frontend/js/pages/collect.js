@@ -1055,7 +1055,7 @@ async function editProduct(id, opts = {}) {
                     <div class="upload-video-container">
                       <div class="upload-video-left">
                         <input type="hidden" id="editCoverVideoUrl" value="${escapeAttr(product.coverVideoUrl || '')}">
-                        <div class="video-wrap add-video-box ${product.coverVideoUrl ? 'has-video' : ''}" id="coverVideoWrap" onclick="document.getElementById('coverVideoFile').click()">
+                        <div class="video-wrap add-video-box ${product.coverVideoUrl ? 'has-video' : ''}" id="coverVideoWrap" onclick="if(!this.classList.contains('has-video')) openAddVideoModal('cover')">
                           ${product.coverVideoUrl
                             ? `<div class="video-player-container">
                                 <video src="${escapeAttr(product.coverVideoUrl)}" preload="metadata" playsinline controls muted></video>
@@ -1078,7 +1078,7 @@ async function editProduct(id, opts = {}) {
                       <div class="upload-video-box">
                         <div class="upload-video-container">
                           <div class="upload-video-left">
-                            <div class="video-wrap add-video-box" onclick="document.getElementById('descVideoFile').click()">
+                            <div class="video-wrap add-video-box" onclick="openAddVideoModal('desc')">
                               <i data-lucide="plus" style="width:24px;height:24px;color:#bbb;"></i>
                             </div>
                           </div>
@@ -4344,8 +4344,10 @@ function handleCoverVideoUpload(input) {
 
 /** 清除封面视频 */
 function clearCoverVideo(e) {
-  e.preventDefault();
-  e.stopPropagation();
+  if (e) {
+    e.preventDefault();
+    e.stopPropagation();
+  }
   const urlInput = document.getElementById('editCoverVideoUrl');
   if (urlInput) urlInput.value = '';
   const fileInput = document.getElementById('coverVideoFile');
@@ -4353,9 +4355,100 @@ function clearCoverVideo(e) {
   const wrap = document.getElementById('coverVideoWrap');
   if (wrap) {
     wrap.classList.remove('has-video');
-    wrap.innerHTML = `<i data-lucide="plus" style="width:24px;height:24px;color:#bbb;"></i>`;
+    wrap.innerHTML = `<div class="upload-placeholder"><i data-lucide="plus" style="width:24px;height:24px;color:#bbb;"></i><span>上传/添加封面视频</span></div>`;
     if (window.lucide) lucide.createIcons();
   }
+}
+
+/** 供用户直接设置封面视频网络直链 */
+function setCoverVideoDirectUrl(url) {
+  const cleanUrl = String(url || '').trim();
+  const urlInput = document.getElementById('editCoverVideoUrl');
+  if (urlInput) urlInput.value = cleanUrl;
+  const wrap = document.getElementById('coverVideoWrap');
+  if (wrap) {
+    wrap.classList.add('has-video');
+    wrap.innerHTML = `<div class="video-player-container">
+      <video src="${escapeAttr(cleanUrl)}" preload="metadata" playsinline controls muted></video>
+      <a href="${escapeAttr(cleanUrl)}" target="_blank" class="video-link-preview-btn" onclick="event.stopPropagation();" title="在新窗口打开原视频">↗ 原视频直链</a>
+      <button class="video-delete-btn" onclick="event.stopPropagation();clearCoverVideo(event)">&times;</button>
+    </div>`;
+  }
+  Toast.show('封面视频直链已设置', 'success');
+}
+
+/** 供用户直接添加描述视频网络直链 */
+function addDescVideoDirectUrl(url) {
+  const cleanUrl = String(url || '').trim();
+  const existing = document.querySelectorAll('.desc-video-item');
+  if (existing.length >= 5) {
+    Toast.show('最多添加5条描述视频', 'warning');
+    return;
+  }
+  const list = document.getElementById('descVideoPreview') || document.getElementById('descVideoList');
+  if (list) {
+    const item = document.createElement('div');
+    item.className = 'desc-video-item';
+    item.setAttribute('data-url', cleanUrl);
+    item.innerHTML = `<video src="${escapeAttr(cleanUrl)}" preload="metadata" playsinline controls muted></video>
+      <a href="${escapeAttr(cleanUrl)}" target="_blank" class="desc-video-link-tag" onclick="event.stopPropagation();" title="在新窗口打开原视频">↗ 直链</a>
+      <button class="video-delete-btn" onclick="removeDescVideo(this)">&times;</button>`;
+    list.appendChild(item);
+  }
+  Toast.show('描述视频已添加', 'success');
+}
+
+/** 弹出添加视频对话框（支持粘贴网络直链与本地上传，对齐毛子ERP） */
+function openAddVideoModal(type = 'cover') {
+  const isCover = type === 'cover';
+  Modal.show({
+    title: isCover ? '添加封面视频' : '添加描述视频',
+    size: 'sm',
+    body: `
+      <div style="display:flex;flex-direction:column;gap:14px;padding:4px 0;">
+        <div>
+          <label style="font-size:13px;font-weight:600;color:var(--text-primary);display:block;margin-bottom:6px;">输入视频网络直链 (URL)</label>
+          <input type="text" id="modalVideoUrlInput" class="maoz-input" placeholder="http:// 或 https:// 开头的 MP4/MOV 直链" style="width:100%;">
+          <div style="font-size:12px;color:var(--text-tertiary);margin-top:6px;">支持 Ozon、1688、OSS、七牛等 CDN 高清视频直链</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:10px;">
+          <div style="flex:1;height:1px;background:#e2e8f0;"></div>
+          <span style="font-size:12px;color:#94a3b8;">或选择本地视频</span>
+          <div style="flex:1;height:1px;background:#e2e8f0;"></div>
+        </div>
+        <div>
+          <button type="button" class="btn btn-secondary" style="width:100%;height:38px;display:flex;align-items:center;justify-content:center;gap:8px;" onclick="document.getElementById('${isCover ? 'coverVideoFile' : 'descVideoFile'}').click();Modal.close();">
+            <i data-lucide="upload" style="width:14px;height:14px;"></i> 从电脑本地选择文件 (MP4 / MOV)
+          </button>
+        </div>
+      </div>
+    `,
+    footer: [
+      { text: '取消', class: 'btn-ghost', onClick: () => Modal.close() },
+      { text: '确定添加', class: 'btn-primary-purple', onClick: () => {
+        const input = document.getElementById('modalVideoUrlInput');
+        const url = (input?.value || '').trim();
+        if (!url) {
+          Toast.show('请输入视频网络直链或点击下方选择本地文件', 'warning');
+          return;
+        }
+        if (!url.startsWith('http://') && !url.startsWith('https://')) {
+          Toast.show('视频链接必须以 http:// 或 https:// 开头', 'error');
+          return;
+        }
+        if (isCover) {
+          setCoverVideoDirectUrl(url);
+        } else {
+          addDescVideoDirectUrl(url);
+        }
+        Modal.close();
+      }}
+    ],
+    onOpen: () => {
+      if (window.lucide) lucide.createIcons();
+      setTimeout(() => document.getElementById('modalVideoUrlInput')?.focus(), 100);
+    }
+  });
 }
 
 /** 处理描述视频文件上传 */

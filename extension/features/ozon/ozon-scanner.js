@@ -1805,9 +1805,15 @@
           product.images = imgs.map(function (img) {
             return stripImageSize(typeof img === 'string' ? img : (img.url || img.src || ''));
           }).filter(isProductImageUrl);
-          // 视频提取（对齐毛子 ERP：直接取 widget.videos 数组）
-          // 数组元素结构由 Ozon 决定，原样透传给后端/前端使用
-          product.videos = Array.isArray(gallery.videos) ? gallery.videos.slice() : [];
+          // 视频提取（对齐毛子 ERP：从 webGallery.videos 提取卖家主图视频直链）
+          const rawVideos = Array.isArray(gallery.videos) ? gallery.videos : [];
+          const sellerVideoUrls = rawVideos.map(function (v) {
+            return typeof v === 'string' ? v : (v.url || v.videoUrl || v.src || '');
+          }).filter(Boolean);
+          product.videos = sellerVideoUrls;
+          if (rawVideos[0] && (rawVideos[0].coverUrl || gallery.videoCover)) {
+            product.coverVideoUrl = rawVideos[0].coverUrl || gallery.videoCover;
+          }
         }
 
         // 解析 webPrice- widget（当前售价 - 与商品页显示一致）

@@ -94,10 +94,41 @@ interface IdentityBrowserState {
   anchorShopId?: number
   currentShopId?: number
   currentClientId?: string
+  verifiedClientId?: string
+  switchError?: string
 }
 const identityBrowserStatus = ref<Record<number, IdentityBrowserState>>({})
 const sharedIdentityAnchorId = ref<number | null>(null)
 const loginCodeInput = ref('')
+
+// 共享账号批量切店队列（后端串行执行，前端只负责入队与轮询进度）
+interface BatchSwitchItem {
+  shopId: number
+  shopName: string
+  clientId: string
+  status: string
+  message: string
+  sellerApiStatus: number | null
+  cookieSynced: boolean
+  finishedAt: string
+}
+interface BatchSwitchState {
+  running: boolean
+  stopped: boolean
+  jobId: string
+  anchorShopId: number | null
+  total: number
+  completed: number
+  succeeded: number
+  failed: number
+  currentShopId: number | null
+  currentShopName: string
+  message: string
+  items: BatchSwitchItem[]
+}
+const batchSwitch = ref<BatchSwitchState | null>(null)
+const batchSwitchPolling = ref(false)
+const showBatchSwitchPanel = ref(false)
 
 const showCkEditor = ref(false)
 const ckEditorTitle = ref('添加保活店铺')
@@ -238,6 +269,130 @@ async function refreshIdentityBrowserStatus(shop: SellerShopItem) {
     }
   } catch {
     // The shop may have been removed while its browser is open.
+  }
+}
+
+// -- 共享账号批量切店 ------------------------------------------------------
+
+function shopsInSharedAccount(): SellerShopItem[] {
+  const anchorId = sharedIdentityAnchorId.value
+  const anchor = ckShops.value.find((item) => item.id === anchorId)
+  const anchorEmail = (anchor?.loginEmail || '').trim().toLowerCase()
+  if (!anchorEmail) {
+    // 没有登录邮箱就无法判定共享账号，退化为仅当前锚定店铺
+    return anchor ? [anchor] : []
+  }
+  return ckShops.value.filter(
+    (item) => (item.loginEmail || '').trim().toLowerCase() === anchorEmail,
+  )
+}
+
+function openBatchSwitchPanel() {
+  if (!sharedIdentityAnchorId.value) {
+    toast('请先打开共享账号浏览器', 'error')
+    return
+  }
+  const accountShops = shopsInSharedAccount()
+  const anchorId = sharedIdentityAnchorId.value
+  const others = accountShops.filter((item) => item.id !== anchorId)
+  if (!others.length) {
+    toast('当前共享账号下没有其他店铺可切换（请确认各店登录邮箱已填写且一致）', 'error')
+    return
+  }
+  showBatchSwitchPanel.value = true
+}
+
+async function startBatchSwitch() {
+  const anchorId = sharedIdentityAnchorId.value
+  if (!anchorId) return
+  const targets = shopsInSharedAccount()
+    .filter((item) => item.id !== anchorId)
+    .map((item) => item.id)
+  if (!targets.length) {
+    toast('没有可切换的目标店铺', 'error')
+    return
+  }
+  try {
+    const res = await http.post<BatchSwitchState>('/api/v1/ozon/ck/shared-identity-batch', {
+      shopIds: targets,
+      anchorShopId: anchorId,
+      syncCookies: true,
+    })
+    batchSwitch.value = res.data
+    toast(`已开始批量切店，共 ${res.data.total} 家店铺`, 'success')
+    pollBatchSwitch()
+  } catch (err) {
+    toast((err as Error).message, 'error')
+  }
+}
+
+async function stopBatchSwitch() {
+  try {
+    const res = await http.post<BatchSwitchState>('/api/v1/ozon/ck/shared-identity-batch/stop')
+    batchSwitch.value = res.data
+    toast('已请求停止批量切店', 'success')
+  } catch (err) {
+    toast((err as Error).message, 'error')
+  }
+}
+
+async function resetBatchSwitch() {
+  try {
+    const res = await http.post<BatchSwitchState>('/api/v1/ozon/ck/shared-identity-batch/reset')
+    batchSwitch.value = res.data
+    batchSwitchPolling.value = false
+  } catch (err) {
+    toast((err as Error).message, 'error')
+  }
+}
+
+async function pollBatchSwitch() {
+  if (batchSwitchPolling.value) return
+  batchSwitchPolling.value = true
+  try {
+    while (batchSwitchPolling.value) {
+      const res = await http.get<BatchSwitchState>('/api/v1/ozon/ck/shared-identity-batch')
+      batchSwitch.value = res.data
+      if (!res.data.running) break
+      await new Promise((resolve) => window.setTimeout(resolve, 2000))
+    }
+  } catch {
+    // 轮询失败就停止，用户可手动重新查询
+  } finally {
+    batchSwitchPolling.value = false
+    const anchorId = sharedIdentityAnchorId.value
+    if (anchorId) {
+      const anchor = ckShops.value.find((item) => item.id === anchorId)
+      if (anchor) await refreshIdentityBrowserStatus(anchor)
+    }
+    await loadCkShops()
+  }
+}
+
+async function refreshBatchSwitchStatus() {
+  try {
+    const res = await http.get<BatchSwitchState>('/api/v1/ozon/ck/shared-identity-batch')
+    batchSwitch.value = res.data
+    if (res.data.running) pollBatchSwitch()
+  } catch {
+    // 后端未启动或队列不可用时保持静默
+  }
+}
+
+function batchItemStatusText(item: BatchSwitchItem): string {
+  switch (item.status) {
+    case 'pending':
+      return '等待切换'
+    case 'switching':
+      return '切换校验中'
+    case 'success':
+      return '已切换并校验'
+    case 'skipped':
+      return '已跳过'
+    case 'failed':
+      return '失败'
+    default:
+      return item.status
   }
 }
 
@@ -1025,6 +1180,13 @@ onMounted(load)
                    >
                      切换到此店
                    </button>
+                   <button
+                     v-if="shop.id === sharedIdentityAnchorId && statusForShop(shop)?.shared"
+                     class="action-link"
+                     @click="openBatchSwitchPanel"
+                   >
+                     批量切店
+                   </button>
                   <button class="action-link" @click="clickLogin(shop)">点击登录</button>
                   <button class="action-link" @click="openFastPasteCk(shop)">粘贴CK</button>
                   <button class="action-link" @click="openEditCkShop(shop)"><Pencil :size="11" /> 编辑</button>
@@ -1044,6 +1206,88 @@ onMounted(load)
           <p>{{ ckLoading ? '加载中...' : '保活池中暂无店铺' }}</p>
           <p style="font-size: 12px; margin-top: 4px">可点击上方「从店铺列表同步」一键将官方店铺导入专属沙箱池</p>
         </div>
+      </div>
+
+      <!-- 共享账号批量切店进度面板 -->
+      <div v-if="showBatchSwitchPanel" class="batch-switch-panel">
+        <div class="batch-switch-head">
+          <strong>共享账号批量切店</strong>
+          <span class="muted-cell">
+            同账号店铺：{{ shopsInSharedAccount().length }} 家（不含锚定店铺则无目标）
+          </span>
+          <button class="action-link" @click="showBatchSwitchPanel = false">收起</button>
+        </div>
+
+        <div class="batch-switch-actions">
+          <button
+            class="action-link primary"
+            :disabled="batchSwitch?.running"
+            @click="startBatchSwitch"
+          >
+            {{ batchSwitch?.running ? '执行中...' : '开始批量切店' }}
+          </button>
+          <button
+            class="action-link"
+            :disabled="!batchSwitch?.running"
+            @click="stopBatchSwitch"
+          >
+            停止
+          </button>
+          <button
+            class="action-link"
+            :disabled="batchSwitch?.running"
+            @click="resetBatchSwitch"
+          >
+            重置
+          </button>
+          <button class="action-link" @click="refreshBatchSwitchStatus">刷新状态</button>
+          <span v-if="batchSwitch?.running" class="muted-cell">
+            正在处理：{{ batchSwitch?.currentShopName || '—' }}
+          </span>
+        </div>
+
+        <div v-if="batchSwitch && batchSwitch.total" class="batch-switch-summary">
+          <span>共 {{ batchSwitch.total }} 家</span>
+          <span style="color: #059669">成功 {{ batchSwitch.succeeded }}</span>
+          <span style="color: #dc2626">失败 {{ batchSwitch.failed }}</span>
+          <span class="muted-cell">{{ batchSwitch.message }}</span>
+        </div>
+
+        <table v-if="batchSwitch?.items?.length" class="collect-table batch-switch-table">
+          <thead>
+            <tr>
+              <th>店铺</th>
+              <th>Client ID</th>
+              <th>结果</th>
+              <th>卖家接口</th>
+              <th>CK 回写</th>
+              <th>说明</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="item in batchSwitch.items" :key="item.shopId">
+              <td>{{ item.shopName }}</td>
+              <td><code>{{ item.clientId || '—' }}</code></td>
+              <td>
+                <span
+                  class="status-badge"
+                  :class="`status-${item.status === 'success' ? 'published' : item.status === 'failed' ? 'failed' : 'pending'}`"
+                >
+                  {{ batchItemStatusText(item) }}
+                </span>
+              </td>
+              <td>{{ item.sellerApiStatus ?? '—' }}</td>
+              <td>
+                <span v-if="item.cookieSynced" class="cookie-tag active">✓ 已回写</span>
+                <span v-else class="muted-cell">—</span>
+              </td>
+              <td><span class="batch-switch-msg">{{ item.message || '—' }}</span></td>
+            </tr>
+          </tbody>
+        </table>
+        <p v-else class="muted-cell" style="margin-top: 8px">
+          尚未运行。开始后每店会依次「切换 → 校验卖家接口 company_id → 回写 CK」，失败不影响后续店铺。
+        </p>
       </div>
     </div>
 
@@ -1419,4 +1663,15 @@ onMounted(load)
 /* 刷新按钮转圈 */
 .spin { animation: spin 0.9s linear infinite; }
 @keyframes spin { from { transform: rotate(0); } to { transform: rotate(360deg); } }
+
+/* 共享账号批量切店面板 */
+.batch-switch-panel { margin-top: 14px; padding: 14px 16px; border: 1px solid var(--border-color-light); border-radius: 8px; background: var(--bg-card); }
+.batch-switch-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; font-size: 13px; }
+.batch-switch-head .action-link { margin-left: auto; }
+.batch-switch-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.batch-switch-actions .action-link.primary { background: #eff6ff; color: #2563eb; border: 1px solid #bfdbfe; border-radius: 6px; padding: 5px 12px; font-weight: 600; }
+.batch-switch-actions .action-link.primary:disabled { opacity: 0.55; cursor: not-allowed; }
+.batch-switch-summary { display: flex; align-items: center; gap: 14px; font-size: 12px; margin-bottom: 10px; flex-wrap: wrap; }
+.batch-switch-table { font-size: 12px; }
+.batch-switch-msg { font-size: 11px; color: var(--text-secondary); display: block; max-width: 420px; word-break: break-word; }
 </style>

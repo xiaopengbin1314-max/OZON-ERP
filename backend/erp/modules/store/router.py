@@ -5,10 +5,12 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ...core.database import get_session
 from . import service
+from .keeper import get_shared_profile_dir
 
 router = APIRouter(tags=["stores"])
 
@@ -652,3 +654,107 @@ def import_stores_to_ck_pool(session: Session = Depends(get_session)) -> dict[st
 def run_due_keepalives() -> dict[str, Any]:
     res = service.keeper.check_due_shops_sync(limit=10)
     return {"totalProcessed": len(res), "results": res}
+
+
+# ============================================================================
+# 共享账号浏览器：多店批量切店队列
+# ============================================================================
+
+
+class SharedSwitchBatchRequest(BaseModel):
+    shopIds: list[int]
+    anchorShopId: int
+    syncCookies: bool = True
+
+
+@router.post(
+    "/api/v1/ozon/ck/shared-identity-batch",
+    summary="批量切换共享账号浏览器到多家店铺（后台队列）",
+)
+def start_shared_identity_batch(body: SharedSwitchBatchRequest) -> dict[str, Any]:
+    from . import switch_queue
+
+    try:
+        return switch_queue.switch_queue.start(
+            body.shopIds, body.anchorShopId, sync_cookies=body.syncCookies
+        )
+    except switch_queue.SwitchQueueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get(
+    "/api/v1/ozon/ck/shared-identity-batch",
+    summary="查询批量切店队列的进度与逐店结果",
+)
+def get_shared_identity_batch() -> dict[str, Any]:
+    from . import switch_queue
+
+    return switch_queue.switch_queue.status()
+
+
+@router.post(
+    "/api/v1/ozon/ck/shared-identity-batch/stop",
+    summary="请求停止正在运行的批量切店队列",
+)
+def stop_shared_identity_batch() -> dict[str, Any]:
+    from . import switch_queue
+
+    try:
+        return switch_queue.switch_queue.request_stop()
+    except switch_queue.SwitchQueueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post(
+    "/api/v1/ozon/ck/shared-identity-batch/reset",
+    summary="清空已结束的批量切店队列状态",
+)
+def reset_shared_identity_batch() -> dict[str, Any]:
+    from . import switch_queue
+
+    try:
+        return switch_queue.switch_queue.reset()
+    except switch_queue.SwitchQueueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get(
+    "/api/v1/ozon/ck/shared-identity-accounts",
+    summary="按登录邮箱列出共享同一账号的店铺分组（批量切店的候选集）",
+)
+def list_shared_identity_accounts(session: Session = Depends(get_session)) -> dict[str, Any]:
+    rows = session.scalars(
+        select(service.OzonSellerShop).order_by(service.OzonSellerShop.id.asc())
+    ).all()
+    groups: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        email = (row.login_email or "").strip().lower()
+        key = email or "__no_email__"
+        group = groups.setdefault(
+            key,
+            {
+                "loginEmail": row.login_email or "",
+                "hasEmail": bool(email),
+                "sharedProfileDir": get_shared_profile_dir(email) if email else "",
+                "shops": [],
+            },
+        )
+        group["shops"].append(
+            {
+                "shopId": row.id,
+                "shopName": row.shop_name,
+                "clientId": str(row.client_id or ""),
+                "ckStatus": row.ck_status,
+                "hasCookie": bool(row.cookie_header),
+            }
+        )
+    ordered = sorted(groups.values(), key=lambda g: (not g["hasEmail"], -len(g["shops"])))
+    return {
+        "total": len(rows),
+        "groups": ordered,
+        "groupsWithEmail": sum(1 for g in ordered if g["hasEmail"]),
+        "shopsWithoutEmail": sum(
+            len(g["shops"]) for g in ordered if not g["hasEmail"]
+        ),
+    }
+

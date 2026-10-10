@@ -118,6 +118,11 @@ class OzonShopSessionKeeper:
                 "anchorShopId": state.get("anchor_shop_id") or shop_id,
                 "currentShopId": state.get("active_shop_id") or shop_id,
                 "currentClientId": state.get("active_client_id") or "",
+                # Company ID Ozon actually served for the live page.  This is the
+                # only trustworthy proof that a switch took effect: the URL query
+                # string is caller-supplied and proves nothing on its own.
+                "verifiedClientId": state.get("verified_client_id") or "",
+                "switchError": state.get("switch_error") or "",
             }
 
     def _screenshot_path(self, shop_id: int) -> str:
@@ -324,6 +329,146 @@ class OzonShopSessionKeeper:
     def _identity_target_url(self, client_id: str) -> str:
         """直接打开商品页：在会话在线时不触发登录跳转，掉线才会跳 signin。"""
         return f"https://seller.ozon.ru/app/products?company_id={client_id}"
+
+    def _probe_seller_api(self, page: Any, client_id: str) -> dict[str, Any]:
+        """Call the seller search API in-page and report what Ozon actually served.
+
+        Returns ``status`` (HTTP code), ``variants``/``total`` (payload shape) and
+        ``companyId`` (the company Ozon bound the response to).  A 200 whose
+        ``companyId`` differs from the requested Client ID means the switch did
+        not take effect, so callers must compare it instead of trusting the URL.
+        """
+        try:
+            result = page.evaluate("""async (cid) => {
+              try {
+                const r = await fetch('/api/v1/search', {
+                  method:'POST', credentials:'include',
+                  headers:{'Content-Type':'application/json',
+                           'x-o3-language':'zh-Hans',
+                           'x-o3-company-id':cid},
+                  body:JSON.stringify({company_id:cid,need_total:true,
+                    filter:{children_nodes:{children_nodes:[
+                      {input_leaf:{sku:{values:['161330324']}}}]}},
+                    pagination:{limit:'1'},is_copy_allowed:false})
+                });
+                let payload = null;
+                try { payload = await r.clone().json(); } catch(e) {}
+                // Prefer the echoed company_id; fall back to the response header.
+                const echoed = payload?.company_id ?? payload?.companyId ?? null;
+                const header = r.headers?.get ? (r.headers.get('x-o3-company-id') || '') : '';
+                return {status:r.status,
+                        variants:Array.isArray(payload?.variants) ? payload.variants.length : 0,
+                        total:payload?.total ?? payload?.total_count ?? null,
+                        companyId: echoed !== null ? String(echoed) : String(header || '')};
+              } catch(e) { return {status:0,error:String(e)}; }
+            }""", str(client_id))
+        except Exception as exc:  # noqa: BLE001
+            return {"status": 0, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+        return result if isinstance(result, dict) else {"status": 0, "error": "invalid probe result"}
+
+    def _perform_shop_switch(
+        self, page: Any, session_id: int, target_shop_id: int, target_client_id: str
+    ) -> str:
+        """Navigate to the target company and verify Ozon actually served it.
+
+        The previous implementation only issued ``page.goto(...?company_id=X)``
+        and immediately recorded the switch as done.  A screenshot from the real
+        run (``backend/data/identity_shots/shop_23.png``) showed the browser
+        sitting on the OzonID login page instead, i.e. the URL was accepted as
+        proof while the session was not actually on that company.  A switch is
+        now only reported as successful when the seller API answers 200 *and*
+        confirms the same company.
+
+        ``session_id`` is the anchor session owning the browser; a switch can be
+        requested from a shop that is not the anchor, so the target shop ID is
+        not a reliable session key.
+
+        Returns a human-readable note; the authoritative outcome is written to
+        the session state (``verified`` / ``verified_client_id`` / ``switch_error``).
+        """
+        def _mark(**changes: Any) -> None:
+            with self._identity_lock:
+                state = self._identity_sessions.get(session_id)
+                if state is not None:
+                    state.update(changes)
+
+        try:
+            page.goto(
+                self._identity_target_url(target_client_id),
+                wait_until="commit", timeout=45000,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _mark(
+                active_shop_id=int(target_shop_id),
+                active_client_id=str(target_client_id),
+                verified=False,
+                verified_client_id="",
+                switch_error=f"导航失败：{type(exc).__name__}: {str(exc)[:140]}",
+            )
+            return f"切店导航失败：{type(exc).__name__}"
+
+        # Ozon hydrates the company context client-side; poll instead of guessing.
+        deadline = time.monotonic() + 30
+        last: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            try:
+                url = (page.url or "").lower()
+            except Exception:
+                break
+            if any(token in url for token in ("signin", "login", "ozonid")):
+                _mark(
+                    active_shop_id=int(target_shop_id),
+                    active_client_id=str(target_client_id),
+                    verified=False,
+                    verified_client_id="",
+                    switch_error="被重定向到登录页，共享会话已失效",
+                    need_login=True,
+                )
+                return f"切店失败：会话失效（{target_client_id} 需要重新登录）"
+
+            last = self._probe_seller_api(page, target_client_id)
+            status = int(last.get("status") or 0)
+            served = str(last.get("companyId") or "").strip()
+            if status == 200 and (not served or served == str(target_client_id).strip()):
+                _mark(
+                    active_shop_id=int(target_shop_id),
+                    active_client_id=str(target_client_id),
+                    verified=True,
+                    verified_client_id=str(target_client_id),
+                    need_login=False,
+                    switch_error="",
+                    seller_api_status=200,
+                    last_checked_at=datetime.now().isoformat(timespec="seconds"),
+                )
+                return f"已切换并校验店铺：{target_client_id}（卖家接口 200）"
+            if status in (401, 403):
+                _mark(
+                    active_shop_id=int(target_shop_id),
+                    active_client_id=str(target_client_id),
+                    verified=False,
+                    verified_client_id="",
+                    switch_error=f"卖家接口返回 HTTP {status}，会话或店铺身份不匹配",
+                    need_login=True,
+                )
+                return f"切店失败：卖家接口 HTTP {status}"
+            page.wait_for_timeout(1000)
+
+        status = int(last.get("status") or 0)
+        served = str(last.get("companyId") or "").strip()
+        if status == 200 and served and served != str(target_client_id).strip():
+            detail = f"卖家接口返回的 company_id 是 {served}，与目标 {target_client_id} 不一致"
+        elif status == 0:
+            detail = f"未能在 30 秒内完成校验：{str(last.get('error') or '接口无响应')[:120]}"
+        else:
+            detail = f"未能在 30 秒内完成校验（最后 HTTP {status}，company_id={served or '未知'}）"
+        _mark(
+            active_shop_id=int(target_shop_id),
+            active_client_id=str(target_client_id),
+            verified=False,
+            verified_client_id="",
+            switch_error=detail,
+        )
+        return f"切店未确认：{detail}"
 
     def _read_login_email(self, page: Any) -> str:
         """读取登录页上已记住/预填的邮箱（Ozon 登录页常带上次登录邮箱）。"""
@@ -883,18 +1028,40 @@ class OzonShopSessionKeeper:
                     if not target_client_id or not target_shop_id:
                         note = "切店参数不完整"
                     else:
-                        page.goto(
-                            self._identity_target_url(target_client_id),
-                            wait_until="commit", timeout=45000,
+                        note = self._perform_shop_switch(
+                            page, shop_id, target_shop_id, target_client_id
                         )
-                        with self._identity_lock:
-                            state = self._identity_sessions.get(shop_id)
-                            if state:
-                                state["active_shop_id"] = target_shop_id
-                                state["active_client_id"] = target_client_id
-                                state["verified"] = False
-                                state["need_login"] = False
-                        note = f"已切换店铺：{command.get('shopName') or target_client_id}"
+                elif action == "sync_cookies":
+                    seq = int(command.get("seq") or 0)
+                    with self._identity_lock:
+                        state = self._identity_sessions.get(shop_id)
+                        active_shop_id = int(state.get("active_shop_id") or shop_id) if state else shop_id
+                    ok = False
+                    try:
+                        before = ""
+                        with session_scope() as session:
+                            row = session.get(OzonSellerShop, active_shop_id)
+                            before = (row.cookie_header or "") if row else ""
+                        self._sync_identity_cookies(active_shop_id, page.context)
+                        with session_scope() as session:
+                            row = session.get(OzonSellerShop, active_shop_id)
+                            after = (row.cookie_header or "") if row else ""
+                        # A write is only "ok" when the stored header actually
+                        # holds a live access token, not merely when no exception
+                        # was raised.
+                        ok = bool(after) and "__Secure-access-token" in after
+                        note = (
+                            f"已回写店铺 {active_shop_id} 的 Cookie"
+                            + ("（内容已更新）" if after != before else "（内容未变）")
+                            if ok
+                            else f"店铺 {active_shop_id} 的 Cookie 回写未取得有效 access token"
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        note = f"Cookie 回写异常：{type(exc).__name__}: {str(exc)[:140]}"
+                    with self._identity_lock:
+                        state = self._identity_sessions.get(shop_id)
+                        if state is not None and int(state.get("cookie_sync_seq") or 0) == seq:
+                            state["cookie_sync_ok"] = ok
                 elif action == "screenshot":
                     shot = self._screenshot_path(shop_id)
                     page.screenshot(path=shot, full_page=False)
@@ -1014,6 +1181,31 @@ class OzonShopSessionKeeper:
                 page.context.close()
             except Exception:
                 pass
+
+    def sync_shared_identity_cookies(self, session_id: int) -> bool:
+        """Ask the browser thread to write the live cookies back to the active shop.
+
+        The API thread has no access to the Playwright context, so the actual
+        scrape has to run inside the browser loop.  This queues a ``sync_cookies``
+        command and waits briefly for the result, which keeps the batch queue's
+        success claim tied to a real DB write instead of an assumption.
+        """
+        with self._identity_lock:
+            state = self._identity_sessions.get(session_id)
+            if not (state and state.get("running")):
+                return False
+            state["cookie_sync_ok"] = None
+            state["cookie_sync_seq"] = int(state.get("cookie_sync_seq") or 0) + 1
+            seq = state["cookie_sync_seq"]
+        self._queue_identity_command(session_id, {"action": "sync_cookies", "seq": seq})
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            with self._identity_lock:
+                state = self._identity_sessions.get(session_id)
+                if state and state.get("cookie_sync_seq") == seq and state.get("cookie_sync_ok") is not None:
+                    return bool(state.get("cookie_sync_ok"))
+            time.sleep(0.2)
+        return False
 
     def _sync_identity_cookies(self, shop_id: int, context: Any) -> None:
         """在线时实时抓取 5 域全量 Cookie 并写回数据库。"""

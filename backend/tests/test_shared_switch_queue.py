@@ -1,0 +1,405 @@
+"""共享账号浏览器多店批量切店队列测试。
+
+覆盖：
+1. 按登录邮箱分组列出共享账号（批量切店的候选集）；
+2. 批量切店入队、逐店结果记录与成功/失败统计；
+3. 切店必须以「卖家接口 company_id 一致」为成功判据，URL 不算证据；
+4. 会话失效（被重定向到登录页）时如实报失败，不谎报成功；
+5. 参数校验与停止/重置语义。
+"""
+from __future__ import annotations
+
+import pytest
+
+from erp.modules.store import keeper as keeper_module
+from erp.modules.store.keeper import OzonShopSessionKeeper, get_shared_profile_dir
+from erp.modules.store.models import OzonSellerShop
+from erp.modules.store.switch_queue import SharedSwitchQueue, SwitchQueueError
+
+
+def _make_shop(db_session, name: str, client_id: str, email: str = "") -> OzonSellerShop:
+    shop = OzonSellerShop(
+        shop_name=name,
+        client_id=client_id,
+        profile_dir=f"/tmp/{name}",
+        login_email=email,
+    )
+    db_session.add(shop)
+    db_session.commit()
+    return shop
+
+
+class FakePage:
+    """Minimal page double: records navigations and returns a scripted URL."""
+
+    def __init__(self, url: str):
+        self.url = url
+        self.visited: list[str] = []
+
+    def goto(self, url, **_kwargs):
+        self.visited.append(url)
+        return None
+
+    def wait_for_timeout(self, _ms):
+        return None
+
+
+# ---------------------------------------------------------------------------
+# 账号分组
+# ---------------------------------------------------------------------------
+
+
+def test_shared_identity_accounts_groups_by_login_email(api_client, db_session):
+    """同一登录邮箱的店铺应聚为一组，并给出共享 profile 目录。"""
+    _make_shop(db_session, "AcctA-Shop1", "770011", "owner@example.com")
+    _make_shop(db_session, "AcctA-Shop2", "770012", "owner@example.com")
+    _make_shop(db_session, "AcctB-Shop1", "770021", "other@example.com")
+    _make_shop(db_session, "NoEmail", "770031", "")
+
+    res = api_client.get("/api/v1/ozon/ck/shared-identity-accounts")
+    assert res.status_code == 200, res.text
+    body = res.json()
+
+    grouped = {g["loginEmail"]: g for g in body["groups"]}
+    assert len(grouped["owner@example.com"]["shops"]) == 2
+    assert len(grouped["other@example.com"]["shops"]) == 1
+    # 无邮箱的店铺单独归组，不与其他账号混在一起
+    assert grouped[""]["hasEmail"] is False
+    assert body["shopsWithoutEmail"] == 1
+
+    expected_dir = get_shared_profile_dir("owner@example.com")
+    assert grouped["owner@example.com"]["sharedProfileDir"] == expected_dir
+    # 同账号两家店必须解析到同一个 profile，否则共享登录不成立
+    assert grouped["owner@example.com"]["shops"][0]["clientId"] != (
+        grouped["owner@example.com"]["shops"][1]["clientId"]
+    )
+
+
+# ---------------------------------------------------------------------------
+# 参数校验
+# ---------------------------------------------------------------------------
+
+
+def test_batch_start_rejects_empty_and_unknown(api_client, db_session):
+    anchor = _make_shop(db_session, "Anchor", "771001", "batch@example.com")
+    target = _make_shop(db_session, "Target", "771002", "batch@example.com")
+
+    empty = api_client.post(
+        "/api/v1/ozon/ck/shared-identity-batch",
+        json={"shopIds": [], "anchorShopId": anchor.id},
+    )
+    assert empty.status_code == 400
+    assert "至少" in empty.json()["detail"]
+
+    unknown = api_client.post(
+        "/api/v1/ozon/ck/shared-identity-batch",
+        json={"shopIds": [target.id, 999999], "anchorShopId": anchor.id},
+    )
+    assert unknown.status_code == 400
+    assert "不存在" in unknown.json()["detail"]
+
+    bad_anchor = api_client.post(
+        "/api/v1/ozon/ck/shared-identity-batch",
+        json={"shopIds": [target.id], "anchorShopId": 999999},
+    )
+    assert bad_anchor.status_code == 400
+    assert "锚定店铺不存在" in bad_anchor.json()["detail"]
+
+
+def test_stop_and_reset_require_running_state(api_client, db_session):
+    """空闲时停止应报错，重置应成功并回到初始态。"""
+    stop = api_client.post("/api/v1/ozon/ck/shared-identity-batch/stop")
+    assert stop.status_code == 400
+    assert "没有正在运行" in stop.json()["detail"]
+
+    reset = api_client.post("/api/v1/ozon/ck/shared-identity-batch/reset")
+    assert reset.status_code == 200
+    assert reset.json()["running"] is False
+    assert reset.json()["items"] == []
+
+
+# ---------------------------------------------------------------------------
+# 切店判据：必须校验 company_id
+# ---------------------------------------------------------------------------
+
+
+def test_switch_requires_matching_company_id(monkeypatch):
+    """卖家接口 200 但 company_id 不是目标店铺时，不得判定切换成功。"""
+    k = OzonShopSessionKeeper()
+    session_id, target_id = 8101, 8102
+    try:
+        with k._identity_lock:
+            k._identity_sessions[session_id] = {
+                "running": True,
+                "shared": True,
+                "active_shop_id": session_id,
+                "active_client_id": "700001",
+            }
+        page = FakePage("https://seller.ozon.ru/app/products?company_id=700002")
+        # Ozon 返回了另一家公司的数据
+        monkeypatch.setattr(
+            k, "_probe_seller_api",
+            lambda page, cid: {"status": 200, "companyId": "700009", "variants": 1},
+        )
+        note = k._perform_shop_switch(page, session_id, target_id, "700002")
+        assert "不一致" in note
+        status = k.identity_browser_status(session_id)
+        assert status["verified"] is False
+        assert status["verifiedClientId"] == ""
+        assert "700009" in status["switchError"]
+    finally:
+        with k._identity_lock:
+            k._identity_sessions.pop(session_id, None)
+
+
+def test_switch_succeeds_only_with_matching_company_id(monkeypatch):
+    """卖家接口 200 且 company_id 一致时，才记录 verified 与 verifiedClientId。"""
+    k = OzonShopSessionKeeper()
+    session_id, target_id = 8201, 8202
+    try:
+        with k._identity_lock:
+            k._identity_sessions[session_id] = {
+                "running": True,
+                "shared": True,
+                "active_shop_id": session_id,
+                "active_client_id": "700001",
+            }
+        page = FakePage("https://seller.ozon.ru/app/products?company_id=700002")
+        monkeypatch.setattr(
+            k, "_probe_seller_api",
+            lambda page, cid: {"status": 200, "companyId": "700002", "variants": 2},
+        )
+        note = k._perform_shop_switch(page, session_id, target_id, "700002")
+        assert "校验" in note
+        status = k.identity_browser_status(session_id)
+        assert status["verified"] is True
+        assert status["verifiedClientId"] == "700002"
+        assert status["currentShopId"] == target_id
+        assert status["switchError"] == ""
+        assert page.visited == [k._identity_target_url("700002")]
+    finally:
+        with k._identity_lock:
+            k._identity_sessions.pop(session_id, None)
+
+
+def test_switch_reports_failure_when_redirected_to_login(monkeypatch):
+    """被重定向到登录页时立即报失败并标记 needLogin，不谎报成功。"""
+    k = OzonShopSessionKeeper()
+    session_id, target_id = 8301, 8302
+    try:
+        with k._identity_lock:
+            k._identity_sessions[session_id] = {
+                "running": True,
+                "shared": True,
+                "active_shop_id": session_id,
+                "active_client_id": "700001",
+            }
+
+        class LoginPage(FakePage):
+            def goto(self, url, **kwargs):
+                super().goto(url, **kwargs)
+                self.url = "https://seller.ozon.ru/signin?redirect=ozonid"
+
+        page = LoginPage("about:blank")
+        note = k._perform_shop_switch(page, session_id, target_id, "700002")
+        assert "会话失效" in note
+        status = k.identity_browser_status(session_id)
+        assert status["verified"] is False
+        assert status["needLogin"] is True
+        assert status["switchError"]
+    finally:
+        with k._identity_lock:
+            k._identity_sessions.pop(session_id, None)
+
+
+def test_switch_times_out_without_claiming_success(monkeypatch):
+    """卖家接口始终非 200 时，轮询超时后报未确认而不是成功。"""
+    k = OzonShopSessionKeeper()
+    session_id, target_id = 8401, 8402
+    try:
+        with k._identity_lock:
+            k._identity_sessions[session_id] = {
+                "running": True,
+                "shared": True,
+                "active_shop_id": session_id,
+                "active_client_id": "700001",
+            }
+        page = FakePage("https://seller.ozon.ru/app/products?company_id=700002")
+        monkeypatch.setattr(
+            k, "_probe_seller_api", lambda page, cid: {"status": 500, "companyId": ""}
+        )
+        # 缩短轮询窗口，避免测试等待 30 秒
+        monkeypatch.setattr(keeper_module.time, "monotonic", _fake_monotonic())
+        note = k._perform_shop_switch(page, session_id, target_id, "700002")
+        assert "未确认" in note or "未能在" in note
+        status = k.identity_browser_status(session_id)
+        assert status["verified"] is False
+        assert status["verifiedClientId"] == ""
+    finally:
+        with k._identity_lock:
+            k._identity_sessions.pop(session_id, None)
+
+
+def _fake_monotonic():
+    """A monotonic clock that advances 20s per call so polling exits fast."""
+    box = {"t": 0.0}
+
+    def _now() -> float:
+        box["t"] += 20.0
+        return box["t"]
+
+    return _now
+
+
+# ---------------------------------------------------------------------------
+# 队列执行
+# ---------------------------------------------------------------------------
+
+
+def test_queue_records_per_shop_results(monkeypatch, db_session):
+    """队列逐店执行并分别记录成功/失败，失败不影响后续店铺。"""
+    calls: list[int] = []
+
+    def fake_switch_one(self, anchor_id, shop_id, client_id, sync):
+        calls.append(shop_id)
+        if client_id == "700102":
+            return {"ok": False, "message": "卖家接口 HTTP 403"}
+        return {
+            "ok": True,
+            "message": "已切换并校验通过",
+            "sellerApiStatus": 200,
+            "cookieSynced": sync,
+        }
+
+    monkeypatch.setattr(SharedSwitchQueue, "_switch_one", fake_switch_one)
+    queue = SharedSwitchQueue()
+    queue._state = {
+        **SharedSwitchQueue._idle_state(),
+        "running": True,
+        "anchorShopId": 1,
+        "total": 3,
+        "items": [
+            {"shopId": 11, "shopName": "S1", "clientId": "700101", "status": "pending",
+             "message": "", "sellerApiStatus": None, "cookieSynced": False, "finishedAt": ""},
+            {"shopId": 12, "shopName": "S2", "clientId": "700102", "status": "pending",
+             "message": "", "sellerApiStatus": None, "cookieSynced": False, "finishedAt": ""},
+            {"shopId": 13, "shopName": "S3", "clientId": "700103", "status": "pending",
+             "message": "", "sellerApiStatus": None, "cookieSynced": False, "finishedAt": ""},
+        ],
+    }
+
+    result = queue._run(anchor_shop_id=1, sync_cookies=True)
+    assert calls == [11, 12, 13]
+    assert result["succeeded"] == 2
+    assert result["failed"] == 1
+    assert result["total"] == 3
+
+    status = queue.status()
+    assert status["running"] is False
+    by_id = {item["shopId"]: item for item in status["items"]}
+    assert by_id[11]["status"] == "success"
+    assert by_id[11]["cookieSynced"] is True
+    assert by_id[12]["status"] == "failed"
+    assert "403" in by_id[12]["message"]
+    assert by_id[13]["status"] == "success"
+    assert "成功 2 家，失败 1 家" in status["message"]
+
+
+def test_queue_marks_missing_client_id_without_switching(monkeypatch, db_session):
+    """缺 Client ID 的店铺直接记失败，不进入切换调用。"""
+    calls: list[int] = []
+    monkeypatch.setattr(
+        SharedSwitchQueue, "_switch_one",
+        lambda self, a, s, c, sync: calls.append(s) or {"ok": True, "message": "x"},
+    )
+    queue = SharedSwitchQueue()
+    queue._state = {
+        **SharedSwitchQueue._idle_state(),
+        "running": True,
+        "anchorShopId": 1,
+        "total": 1,
+        "items": [
+            {"shopId": 21, "shopName": "NoClient", "clientId": "", "status": "pending",
+             "message": "", "sellerApiStatus": None, "cookieSynced": False, "finishedAt": ""},
+        ],
+    }
+    result = queue._run(anchor_shop_id=1, sync_cookies=False)
+    assert calls == []
+    assert result["failed"] == 1
+    item = queue.status()["items"][0]
+    assert "Client ID" in item["message"]
+
+
+def test_queue_respects_stop_request(monkeypatch, db_session):
+    """停止后剩余店铺标记为 skipped，且不继续调用切换。"""
+    calls: list[int] = []
+    queue = SharedSwitchQueue()
+
+    def fake_switch_one(self, anchor_id, shop_id, client_id, sync):
+        calls.append(shop_id)
+        # 第一家处理完成后模拟用户点停止
+        with queue._lock:
+            queue._state["stopped"] = True
+        return {"ok": True, "message": "ok", "cookieSynced": False, "sellerApiStatus": 200}
+
+    monkeypatch.setattr(SharedSwitchQueue, "_switch_one", fake_switch_one)
+    queue._state = {
+        **SharedSwitchQueue._idle_state(),
+        "running": True,
+        "anchorShopId": 1,
+        "total": 3,
+        "items": [
+            {"shopId": 31, "shopName": "A", "clientId": "700301", "status": "pending",
+             "message": "", "sellerApiStatus": None, "cookieSynced": False, "finishedAt": ""},
+            {"shopId": 32, "shopName": "B", "clientId": "700302", "status": "pending",
+             "message": "", "sellerApiStatus": None, "cookieSynced": False, "finishedAt": ""},
+            {"shopId": 33, "shopName": "C", "clientId": "700303", "status": "pending",
+             "message": "", "sellerApiStatus": None, "cookieSynced": False, "finishedAt": ""},
+        ],
+    }
+    result = queue._run(anchor_shop_id=1, sync_cookies=False)
+    assert calls == [31]
+    assert result["stopped"] is True
+    by_id = {item["shopId"]: item for item in queue.status()["items"]}
+    assert by_id[32]["status"] == "skipped"
+    assert by_id[33]["status"] == "skipped"
+
+
+def test_queue_start_rejects_double_run(api_client, db_session, monkeypatch):
+    """队列运行中再次入队应被拒绝。"""
+    from erp.modules.store import switch_queue as switch_queue_module
+
+    monkeypatch.setattr(
+        switch_queue_module.job_store, "submit",
+        lambda module, title, worker: {"id": "job-test-1"},
+    )
+    anchor = _make_shop(db_session, "QAnchor", "772001", "queue@example.com")
+    t1 = _make_shop(db_session, "QT1", "772002", "queue@example.com")
+    t2 = _make_shop(db_session, "QT2", "772003", "queue@example.com")
+
+    queue = switch_queue_module.switch_queue
+    queue._state = SharedSwitchQueue._idle_state()
+    try:
+        first = api_client.post(
+            "/api/v1/ozon/ck/shared-identity-batch",
+            json={"shopIds": [t1.id], "anchorShopId": anchor.id},
+        )
+        assert first.status_code == 200, first.text
+        assert first.json()["running"] is True
+        assert first.json()["jobId"] == "job-test-1"
+
+        second = api_client.post(
+            "/api/v1/ozon/ck/shared-identity-batch",
+            json={"shopIds": [t2.id], "anchorShopId": anchor.id},
+        )
+        assert second.status_code == 400
+        assert "已在运行" in second.json()["detail"]
+    finally:
+        # 该队列是进程级单例，测试后必须复位，避免污染其他测试文件
+        queue._state = SharedSwitchQueue._idle_state()
+
+
+def test_sync_cookies_returns_false_without_running_session():
+    """没有运行中的共享会话时，回写接口返回 False 而不是抛错。"""
+    k = OzonShopSessionKeeper()
+    assert k.sync_shared_identity_cookies(999999) is False

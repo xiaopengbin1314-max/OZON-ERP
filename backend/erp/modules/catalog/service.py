@@ -242,7 +242,7 @@ def _merge_existing(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[
     merged = dict(existing)
     preserve = {"id", "createdAt", "status", "publishStatus", "publishTaskId", "ozonProductId"}
     user_fields = {"title", "description", "images", "detailImages", "weight", "length", "width", "height", "price", "oldPrice", "sourcePrice", "brand", "attributes", "skuAttrs", "skus", "videos", "coverVideoUrl", "sourceLinks"}
-    refresh = {"skuList", "variants", "category", "categoryPath", "sourceLink", "sourceName", "descriptionCategoryId", "typeId", "currency", "currencyCode", "richContent", "contentType", "scannerVersion", "variantDetailCoverage"}
+    refresh = {"skuList", "variants", "category", "categoryPath", "sourceLink", "sourceName", "descriptionCategoryId", "typeId", "currency", "currencyCode", "richContent", "contentType", "scannerVersion", "variantDetailCoverage", "mergeCode"}
     list_fields = {"images", "detailImages", "videos", "videoList", "attributes", "skuAttrs", "skus", "rows", "sourceLinks"}
     dimension_fields = {"weight", "weightValue", "weightUnit", "dimensions", "width", "height", "length"}
     is_selection_import = incoming.get("scanVersion") == "selection-asset"
@@ -275,7 +275,7 @@ def _merge_existing(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[
                     }
                 elif normalize.is_empty_value(merged.get(key)) and not normalize.is_empty_value(value):
                     merged[key] = value
-            elif is_selection_import and key in ("price", "oldPrice", "sourcePrice", "sourceId", "sourceName", "sourceLink", "description", "richContent", "videos", "coverVideoUrl", "videoList", "tags", "hashtags"):
+            elif is_selection_import and key in ("price", "oldPrice", "sourcePrice", "sourceId", "sourceName", "sourceLink", "description", "richContent", "videos", "coverVideoUrl", "videoList", "tags", "hashtags", "mergeCode"):
                 if not normalize.is_empty_value(value): merged[key] = value
             elif normalize.is_empty_value(merged.get(key)) and not normalize.is_empty_value(value):
                 merged[key] = value

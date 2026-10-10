@@ -96,8 +96,49 @@ interface ExtensionSpec {
 interface CapabilitiesResponse {
   microkernel: MicrokernelStatus
   engines: CoreEngine[]
+  capabilities?: CapabilityItem[]
+  capability_summary?: CapabilitySummary
   topology: SystemTopology
   extension_spec: ExtensionSpec
+}
+
+interface CapabilityHealth {
+  state: 'ready' | 'degraded' | 'unconfigured' | 'unavailable'
+  detail: string
+  latency_ms: number
+  checked_at: string
+}
+
+interface CapabilityItem {
+  key: string
+  name: string
+  category: string
+  version: string
+  description: string
+  channels: string[]
+  upstream: string[]
+  downstream: string[]
+  inputs: string[]
+  outputs: string[]
+  meta: Record<string, unknown>
+  health: CapabilityHealth
+}
+
+interface CapabilitySummary {
+  total: number
+  counts: Record<string, number>
+  ready: number
+  degraded: number
+  unconfigured: number
+  unavailable: number
+  checked_at: string
+}
+
+interface SellerSpriteConfig {
+  enabled: boolean
+  channel: 'api' | 'mcp' | 'csv'
+  api: { base_url: string; api_key: string; has_key: boolean; timeout_seconds: number }
+  mcp: { transport: string; url: string; command: string; args: string[]; timeout_seconds: number }
 }
 
 interface ModuleInfo {
@@ -119,6 +160,26 @@ const selectedCategory = ref<string>('all')
 const expandedEngines = ref<Record<string, boolean>>({})
 const highlightedEngineKey = ref<string>('')
 const showModulesTable = ref(false)
+
+// 能力层（技能）状态
+const capabilities = ref<CapabilityItem[]>([])
+const capabilitySummary = ref<CapabilitySummary | null>(null)
+const capabilityProbing = ref(false)
+const spriteDialogVisible = ref(false)
+const spriteSaving = ref(false)
+const spriteConfig = ref<SellerSpriteConfig>({
+  enabled: false,
+  channel: 'api',
+  api: { base_url: 'https://api.sellersprite.com', api_key: '', has_key: false, timeout_seconds: 30 },
+  mcp: { transport: 'http', url: '', command: '', args: [], timeout_seconds: 30 },
+})
+
+const capabilityStateMeta: Record<string, { label: string; tone: string }> = {
+  ready: { label: '可用', tone: 'ok' },
+  degraded: { label: '降级', tone: 'warn' },
+  unconfigured: { label: '未配置', tone: 'idle' },
+  unavailable: { label: '不可用', tone: 'err' },
+}
 
 // 分类列表
 const categories = computed(() => {
@@ -169,6 +230,8 @@ async function loadCapabilities() {
 
     microkernel.value = capRes.data.microkernel
     engines.value = capRes.data.engines
+    capabilities.value = capRes.data.capabilities || []
+    capabilitySummary.value = capRes.data.capability_summary || null
     topology.value = capRes.data.topology
     extensionSpec.value = capRes.data.extension_spec
     modules.value = modRes.data.modules
@@ -183,6 +246,48 @@ async function loadCapabilities() {
     error.value = (exc as Error).message || '获取系统能力与引擎状态失败'
   } finally {
     loading.value = false
+  }
+}
+
+// 强制重新探测所有技能（真实调用，非静态状态）
+async function reprobeCapabilities() {
+  capabilityProbing.value = true
+  try {
+    const res = await http.post<{ capabilities: CapabilityItem[]; total: number }>(
+      '/api/system/capabilities/probe',
+    )
+    capabilities.value = res.data.capabilities
+    capabilitySummary.value = null
+    await loadCapabilities()
+  } catch (exc) {
+    error.value = (exc as Error).message || '重新探测技能失败'
+  } finally {
+    capabilityProbing.value = false
+  }
+}
+
+// 打开卖家精灵配置
+async function openSpriteConfig() {
+  spriteDialogVisible.value = true
+  try {
+    const res = await http.get<SellerSpriteConfig>('/api/system/skills/sellersprite/config')
+    spriteConfig.value = res.data
+  } catch (exc) {
+    error.value = (exc as Error).message || '读取卖家精灵配置失败'
+  }
+}
+
+// 保存卖家精灵配置（api_key 传掩码或空串表示不修改）
+async function saveSpriteConfig() {
+  spriteSaving.value = true
+  try {
+    await http.put('/api/system/skills/sellersprite/config', spriteConfig.value)
+    await openSpriteConfig()
+    await loadCapabilities()
+  } catch (exc) {
+    error.value = (exc as Error).message || '保存卖家精灵配置失败'
+  } finally {
+    spriteSaving.value = false
   }
 }
 
@@ -358,6 +463,59 @@ onMounted(() => {
           <span class="df-tag">多店铺配额上满</span>
           <span class="df-arrow">➔</span>
           <span class="df-tag">/v2/products/stocks 库存闭环</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 可插拔能力层（技能）：卖家精灵 / 生图 / 文案，健康状态来自真实探测 -->
+    <div class="section-card engines-card capability-card">
+      <div class="section-card-head">
+        <div class="section-title-wrap">
+          <div class="icon-avatar avatar-emerald">
+            <Sparkles :size="18" />
+          </div>
+          <div>
+            <h3>可插拔能力层 (Capability Layer)</h3>
+            <p class="section-desc">
+              卖家精灵 / 生图 / 文案各自独立注册与健康探测；状态为四态，不写静态 running
+            </p>
+          </div>
+        </div>
+        <div class="engine-controls">
+          <span v-if="capabilitySummary" class="tiny-chip chip-neutral">
+            {{ capabilitySummary.ready }} 可用 / {{ capabilitySummary.total }} 已注册
+          </span>
+          <button class="ghost-btn" :disabled="capabilityProbing" @click="reprobeCapabilities">
+            <RefreshCw :size="14" :class="{ spin: capabilityProbing }" />
+            {{ capabilityProbing ? '探测中…' : '重新探测' }}
+          </button>
+        </div>
+      </div>
+
+      <div class="capability-grid">
+        <div v-for="cap in capabilities" :key="cap.key" class="capability-item">
+          <div class="cap-head">
+            <span class="cap-name">{{ cap.name }}</span>
+            <span class="cap-state" :class="'state-' + (capabilityStateMeta[cap.health.state]?.tone || 'idle')">
+              {{ capabilityStateMeta[cap.health.state]?.label || cap.health.state }}
+            </span>
+          </div>
+          <div class="cap-desc">{{ cap.description }}</div>
+          <div class="cap-detail">{{ cap.health.detail || '—' }}</div>
+          <div class="cap-foot">
+            <span class="tiny-chip chip-neutral">{{ cap.category }} · v{{ cap.version }}</span>
+            <span v-for="ch in cap.channels" :key="ch" class="tiny-chip chip-neutral">{{ ch }}</span>
+            <button
+              v-if="cap.key === 'sellersprite'"
+              class="ghost-btn tiny"
+              @click="openSpriteConfig"
+            >
+              配置
+            </button>
+          </div>
+        </div>
+        <div v-if="!capabilities.length" class="capability-empty">
+          能力未注册或未加载；请检查后端 capabilities/bootstrap.py
         </div>
       </div>
     </div>
@@ -592,6 +750,85 @@ onMounted(() => {
             </tr>
           </tbody>
         </table>
+      </div>
+    </div>
+
+    <!-- 卖家精灵技能配置弹窗 -->
+    <div v-if="spriteDialogVisible" class="sprite-mask" @click.self="spriteDialogVisible = false">
+      <div class="sprite-dialog">
+        <div class="sprite-head">
+          <div>
+            <h3>卖家精灵技能配置</h3>
+            <p class="section-desc">竞品 ASIN / 关键词 / 以图搜品；Key 加密存储，接口只返回掩码</p>
+          </div>
+          <button class="ghost-btn" @click="spriteDialogVisible = false">✕</button>
+        </div>
+
+        <div class="sprite-body">
+          <label class="sprite-row">
+            <span>启用技能</span>
+            <input v-model="spriteConfig.enabled" type="checkbox" />
+          </label>
+
+          <label class="sprite-row">
+            <span>接入通道</span>
+            <select v-model="spriteConfig.channel">
+              <option value="api">官方 API（REST）</option>
+              <option value="mcp">MCP Server</option>
+              <option value="csv">CSV 兜底（本地文件）</option>
+            </select>
+          </label>
+
+          <template v-if="spriteConfig.channel === 'api'">
+            <label class="sprite-row">
+              <span>Base URL</span>
+              <input v-model="spriteConfig.api.base_url" placeholder="https://api.sellersprite.com" />
+            </label>
+            <label class="sprite-row">
+              <span>API Key</span>
+              <input
+                v-model="spriteConfig.api.api_key"
+                type="text"
+                :placeholder="spriteConfig.api.has_key ? '已配置（留空或保留掩码即不修改）' : '粘贴 API Key'"
+              />
+            </label>
+          </template>
+
+          <template v-else-if="spriteConfig.channel === 'mcp'">
+            <label class="sprite-row">
+              <span>传输方式</span>
+              <select v-model="spriteConfig.mcp.transport">
+                <option value="http">HTTP（远程 MCP Server）</option>
+                <option value="stdio">stdio（本地进程）</option>
+              </select>
+            </label>
+            <label v-if="spriteConfig.mcp.transport === 'http'" class="sprite-row">
+              <span>服务地址</span>
+              <input v-model="spriteConfig.mcp.url" placeholder="https://.../mcp" />
+            </label>
+            <label v-else class="sprite-row">
+              <span>启动命令</span>
+              <input v-model="spriteConfig.mcp.command" placeholder="npx" />
+            </label>
+          </template>
+
+          <p v-else class="sprite-hint">
+            CSV 通道：把竞品 CSV 放到 <code>backend/data/sellersprite/</code>，
+            列名需含 <code>asin</code>；关键词 CSV 另含 <code>keyword / search_volume / competition / conversion</code>。
+          </p>
+
+          <p class="sprite-hint">
+            提示：REST 的接口路径与 MCP 的工具名按官方文档在
+            <code>capabilities/sellersprite/client.py</code> 内调整；Key 到位后改这一个文件即可。
+          </p>
+        </div>
+
+        <div class="sprite-foot">
+          <button class="ghost-btn" @click="spriteDialogVisible = false">取消</button>
+          <button class="ghost-btn primary" :disabled="spriteSaving" @click="saveSpriteConfig">
+            {{ spriteSaving ? '保存中…' : '保存并重新探测' }}
+          </button>
+        </div>
       </div>
     </div>
   </div>
@@ -1495,5 +1732,115 @@ onMounted(() => {
   .detail-grid {
     grid-template-columns: 1fr;
   }
+}
+
+/* ---------- 能力层（技能）卡片 ---------- */
+.capability-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 12px;
+  padding: 14px 18px 18px;
+}
+.capability-item {
+  border: 1px solid var(--border, #e6eaf0);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--surface, #fff);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.cap-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.cap-name { font-weight: 600; font-size: 13.5px; }
+.cap-state {
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.state-ok { background: #e7f7ec; color: #12a150; }
+.state-warn { background: #fff5e6; color: #d98300; }
+.state-idle { background: #f1f3f7; color: #7b8494; }
+.state-err { background: #fdecec; color: #e5484d; }
+.cap-desc { font-size: 12px; color: #5b6472; line-height: 1.5; }
+.cap-detail { font-size: 11.5px; color: #98a1b0; }
+.cap-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border, #e6eaf0);
+}
+.capability-empty { padding: 18px; color: #98a1b0; font-size: 12.5px; }
+.ghost-btn.tiny { font-size: 11.5px; padding: 2px 8px; }
+
+/* ---------- 卖家精灵配置弹窗 ---------- */
+.sprite-mask {
+  position: fixed;
+  inset: 0;
+  background: rgba(20, 30, 50, 0.35);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 60;
+}
+.sprite-dialog {
+  width: 560px;
+  max-width: 92vw;
+  max-height: 86vh;
+  overflow: auto;
+  background: #fff;
+  border-radius: 12px;
+  box-shadow: 0 18px 50px rgba(20, 30, 50, 0.25);
+}
+.sprite-head,
+.sprite-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+}
+.sprite-head { border-bottom: 1px solid var(--border, #e6eaf0); }
+.sprite-foot { border-top: 1px solid var(--border, #e6eaf0); justify-content: flex-end; }
+.sprite-head h3 { font-size: 15px; margin: 0 0 2px; }
+.sprite-body { padding: 14px 18px; display: flex; flex-direction: column; gap: 10px; }
+.sprite-row {
+  display: grid;
+  grid-template-columns: 110px 1fr;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+}
+.sprite-row > span { color: #5b6472; }
+.sprite-row input[type='text'],
+.sprite-row input:not([type]),
+.sprite-row select {
+  height: 32px;
+  border: 1px solid var(--border, #e6eaf0);
+  border-radius: 6px;
+  padding: 0 10px;
+  font-size: 12.5px;
+  width: 100%;
+}
+.sprite-row input[type='checkbox'] { width: 16px; height: 16px; justify-self: start; }
+.sprite-hint { font-size: 11.5px; color: #98a1b0; line-height: 1.6; margin: 0; }
+.sprite-hint code {
+  background: #f4f6f9;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 11px;
+}
+.ghost-btn.primary {
+  background: var(--brand, #2f6bff);
+  border-color: var(--brand, #2f6bff);
+  color: #fff;
 }
 </style>

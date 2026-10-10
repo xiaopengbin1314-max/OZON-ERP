@@ -555,3 +555,109 @@ def map_ozon_status_to_frontend(ozon_status) -> str:
     if not ozon_status:
         return "reviewing"
     return OZON_STATUS_TO_FRONTEND.get(str(ozon_status).strip().lower(), "reviewing")
+
+
+# ========== FBS 订单（posting）==========
+
+# Ozon v3 posting 状态 -> 中文标签（列表筛选口径）
+OZON_ORDER_STATUS_LABELS: dict[str, str] = {
+    "awaiting_packaging": "等待备货",
+    "awaiting_deliver": "等待发货",
+    "delivering": "运输中",
+    "delivered": "已签收",
+    "cancelled": "已取消",
+    "not_accepted": "未受理",
+    "arbitration": "仲裁中",
+    "client_arbitration": "买家仲裁",
+    "sent_by_seller": "已发运",
+    "awaiting_registration": "等待登记",
+    "acceptance_in_progress": "验收中",
+}
+
+
+def map_order_status_label(status) -> str:
+    return OZON_ORDER_STATUS_LABELS.get(str(status or "").strip().lower(), str(status or ""))
+
+
+def list_postings(
+    *,
+    status: str | None = None,
+    since: str | None = None,
+    to: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+    client_id=None,
+    api_key=None,
+) -> list[dict[str, Any]]:
+    """拉取一批 FBS 订单（posting）。返回 Ozon 原始 result 列表。"""
+    flt: dict[str, Any] = {}
+    if status:
+        flt["status"] = status
+    if since:
+        flt["since"] = since
+    if to:
+        flt["to"] = to
+    body = {"dir": "DESC", "filter": flt, "limit": min(max(int(limit or 100), 1), 1000), "offset": max(int(offset or 0), 0)}
+    data = _call_ozon_api("/v3/posting/fbs/list", body, client_id, api_key)
+    result = data.get("result")
+    if isinstance(result, dict):
+        return result.get("postings") or []
+    return result if isinstance(result, list) else []
+
+
+def list_all_postings(
+    *,
+    since: str | None = None,
+    to: str | None = None,
+    statuses: list[str] | None = None,
+    max_items: int = 1000,
+    client_id=None,
+    api_key=None,
+) -> list[dict[str, Any]]:
+    """按状态分页拉取全部订单（上限 max_items，防止失控）。"""
+    collected: list[dict[str, Any]] = []
+    wanted = statuses or [None]
+    for status in wanted:
+        offset = 0
+        while len(collected) < max_items:
+            batch = list_postings(
+                status=status, since=since, to=to, limit=200, offset=offset,
+                client_id=client_id, api_key=api_key,
+            )
+            if not batch:
+                break
+            collected.extend(batch)
+            if len(batch) < 200:
+                break
+            offset += 200
+        if len(collected) >= max_items:
+            break
+    return collected[:max_items]
+
+
+def get_posting(posting_number: str, client_id=None, api_key=None) -> dict[str, Any]:
+    data = _call_ozon_api(
+        "/v3/posting/fbs/get",
+        {"posting_number": str(posting_number), "with": {"analytics_data": True, "financial_data": True}},
+        client_id,
+        api_key,
+    )
+    return data.get("result") or {}
+
+
+def ship_posting(posting_number: str, packages: list[dict[str, Any]] | None = None,
+                 client_id=None, api_key=None) -> dict[str, Any]:
+    """标记订单发货（打包并交付）。"""
+    body = {
+        "posting_number": str(posting_number),
+        "packages": packages or [],
+    }
+    data = _call_ozon_api("/v4/posting/fbs/ship", body, client_id, api_key)
+    return data.get("result") or data
+
+
+def cancel_posting(posting_number: str, cancel_reason_id: int = 352,
+                   client_id=None, api_key=None) -> dict[str, Any]:
+    body = {"posting_number": str(posting_number), "cancel_reason_id": int(cancel_reason_id)}
+    data = _call_ozon_api("/v2/posting/fbs/cancel", body, client_id, api_key)
+    return data.get("result") or data

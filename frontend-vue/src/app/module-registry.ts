@@ -5,13 +5,14 @@ import { dashboardModule } from '@/modules/dashboard'
 import { mediaModule } from '@/modules/media'
 import { pricingModule } from '@/modules/pricing'
 import { onlineProductsModule } from '@/modules/online-products'
+import { ordersModule } from '@/modules/orders'
 import { publishModule } from '@/modules/publish'
 import { storeModule } from '@/modules/store'
 import { systemModule } from '@/modules/system'
 import { selectionModule } from '@/modules/selection'
 import { templateModule } from '@/modules/template'
 
-export const appModules: AppModule[] = [dashboardModule, catalogModule, selectionModule, mediaModule, pricingModule, onlineProductsModule, publishModule, storeModule, aiModule, templateModule, systemModule]
+export const appModules: AppModule[] = [dashboardModule, catalogModule, selectionModule, mediaModule, pricingModule, onlineProductsModule, ordersModule, publishModule, storeModule, aiModule, templateModule, systemModule]
 
 /**
  * 侧栏导航结构与旧版 frontend/index.html:448-608 完全一致。
@@ -46,6 +47,19 @@ export const navigationGroups: Array<{
           { label: '定价计算器', path: '/pricing', icon: 'calculator', order: 2 },
           { label: '在线商品', path: '/online-products', icon: 'package', order: 3 },
         ],
+      },
+    ],
+  },
+  {
+    label: '订单',
+    order: 18,
+    items: [
+      {
+        label: '订单',
+        path: '',
+        icon: 'clipboard-list',
+        order: 0,
+        children: [{ label: '我的订单', path: '/orders', icon: 'clipboard-list', order: 0 }],
       },
     ],
   },

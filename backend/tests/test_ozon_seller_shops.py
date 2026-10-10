@@ -1,0 +1,684 @@
+"""Ozon 卖家 CK 保活池与 Token 租借中心测试。
+
+覆盖：
+1. 数据库模型与约束；
+2. 店铺保活池 CRUD、状态统计与批量同步；
+3. Token 租借 (lease) 调度策略（rotate/first/random）与失效熔断上报 (report_fail)；
+4. Playwright 独立沙箱静默保活逻辑（含 75 分钟续期与凭证校验）。
+"""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from erp.modules.store.keeper import OzonShopSessionKeeper, cookie_header_to_playwright_cookies, keeper
+from erp.modules.store.models import OzonSellerShop, Store
+
+
+def test_seller_shop_crud_and_stats(api_client, db_session):
+    # 1. 创建保活店铺
+    res = api_client.post(
+        "/api/v1/ozon/ck/shops",
+        json={
+            "shopName": "测试店铺-01",
+            "clientId": "990001",
+            "apiKey": "test-key-123",
+            "warehouseId": "wh_01",
+            "proxyUrl": "http://user:pass@127.0.0.1:8080",
+        },
+    )
+    assert res.status_code == 200, res.text
+    shop = res.json()
+    assert shop["clientId"] == "990001"
+    assert shop["shopName"] == "测试店铺-01"
+    assert shop["ckStatus"] == "renewing"
+    assert "shop_990001" in shop["profileDir"]
+    shop_id = shop["id"]
+
+    # 2. 重复 clientId 拦截
+    dup = api_client.post(
+        "/api/v1/ozon/ck/shops",
+        json={"shopName": "重复店铺", "clientId": "990001"},
+    )
+    assert dup.status_code == 400
+    assert "已在保活池中存在" in dup.json()["detail"]
+
+    # 3. 查看列表与统计
+    list_res = api_client.get("/api/v1/ozon/ck/shops")
+    assert list_res.status_code == 200
+    data = list_res.json()
+    assert data["total"] >= 1
+    assert data["stats"]["renewing"] >= 1
+
+    # 4. 更新店铺信息
+    up_res = api_client.put(
+        f"/api/v1/ozon/ck/shops/{shop_id}",
+        json={
+            "shopName": "测试店铺-改名",
+            "cookieHeader": "__Secure-access-token=token_abc; sc_company_id=990001",
+        },
+    )
+    assert up_res.status_code == 200
+    up_data = up_res.json()
+    assert up_data["shopName"] == "测试店铺-改名"
+    assert up_data["ckStatus"] == "active"
+    assert up_data["hasCookie"] is True
+
+    # 5. 删除店铺
+    del_res = api_client.delete(f"/api/v1/ozon/ck/shops/{shop_id}")
+    assert del_res.status_code == 200
+    assert api_client.get(f"/api/v1/ozon/ck/shops/{shop_id}").status_code == 404
+
+
+def test_token_lease_and_report_fail(api_client, db_session):
+    # 清理或添加已知店铺
+    now = datetime.now()
+    shop1 = OzonSellerShop(
+        shop_name="Lease-Shop-1",
+        client_id="880001",
+        cookie_header="__Secure-access-token=token_881; sc_company_id=880001",
+        profile_dir="/tmp/shop_880001",
+        ck_status="active",
+        last_keepalive_at=now,
+        next_renew_at=now + timedelta(minutes=75),
+    )
+    shop2 = OzonSellerShop(
+        shop_name="Lease-Shop-2",
+        client_id="880002",
+        cookie_header="__Secure-access-token=token_882; sc_company_id=880002",
+        profile_dir="/tmp/shop_880002",
+        ck_status="active",
+        last_keepalive_at=now - timedelta(minutes=30),
+        next_renew_at=now + timedelta(minutes=45),
+    )
+    db_session.add_all([shop1, shop2])
+    db_session.commit()
+
+    # 1. 正常租借（标准路径与别名路径）
+    lease1 = api_client.get("/api/v1/ozon/ck/lease", params={"mode": "first"}).json()
+    assert lease1["code"] == 200
+    assert lease1["data"]["clientId"] in ("880001", "880002")
+    assert "__Secure-access-token=" in lease1["data"]["cookie"]
+    assert lease1["data"]["expiresInSec"] > 0
+
+    lease_alias = api_client.get("/api/ozon/ck/lease", params={"mode": "rotate"}).json()
+    assert lease_alias["code"] == 200
+    assert "__Secure-access-token=" in lease_alias["data"]["cookie"]
+
+    # 2. 第一次失败上报（熔断流转为 renewing）
+    fail1 = api_client.post(
+        "/api/v1/ozon/ck/report_fail",
+        json={"clientId": "880001", "reason": "401 Unauthenticated"},
+    ).json()
+    assert fail1["code"] == 200
+    assert fail1["data"]["ckStatus"] == "renewing"
+    assert fail1["data"]["consecutiveFails"] == 1
+
+    # 3. 第二次失败上报（熔断流转为 expired）
+    fail2 = api_client.post(
+        "/api/ozon/ck/report_fail",
+        json={"clientId": "880001", "reason": "401 Unauthenticated again"},
+    ).json()
+    assert fail2["code"] == 200
+    assert fail2["data"]["ckStatus"] == "expired"
+    assert fail2["data"]["consecutiveFails"] == 2
+
+
+def test_import_from_stores(api_client, db_session):
+    store = Store(
+        store_id="shop_test_sync",
+        alias="SyncStore",
+        client_id="770001",
+        api_key="key770",
+        seller_cookies="__Secure-access-token=sync_tok; sc_company_id=770001",
+        auth_status="active",
+    )
+    db_session.add(store)
+    db_session.commit()
+
+    res = api_client.post("/api/v1/ozon/ck/shops/import-from-stores")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["data"]["totalInPool"] >= 1
+
+    # 校验保活池中是否包含该店铺
+    shops = api_client.get("/api/v1/ozon/ck/shops", params={"keyword": "770001"}).json()
+    found = next((s for s in shops["list"] if s["clientId"] == "770001"), None)
+    assert found is not None
+    assert found["shopName"] == "SyncStore"
+    assert found["hasCookie"] is True
+
+
+def test_manual_api_store_cookie_is_linked_to_ck_pool(api_client, db_session):
+    cookie = "__Secure-access-token=manual_token; sc_company_id=550001"
+    created = api_client.post("/api/stores", json={
+        "storeId": "550001", "alias": "Manual CK Store", "currency": "CNY",
+        "clientId": "550001", "apiKey": "manual-api-key", "authStatus": "active",
+        "cookieHeader": cookie,
+    })
+    assert created.status_code == 200, created.text
+
+    pool = api_client.get("/api/v1/ozon/ck/shops", params={"keyword": "550001"}).json()
+    linked = next(shop for shop in pool["list"] if shop["clientId"] == "550001")
+    assert linked["shopName"] == "Manual CK Store"
+    assert linked["hasCookie"] is True
+    assert linked["ckStatus"] == "active"
+
+
+def test_batch_store_import_cookie_column_is_linked_to_ck_pool(api_client):
+    csv_data = (
+        "店铺名称,Client ID,API Key,货币类型,Cookie\n"
+        "Batch CK Store,550002,batch-api-key,CNY,__Secure-access-token=batch_token; sc_company_id=550002\n"
+    )
+    response = api_client.post(
+        "/api/stores/import",
+        files={"file": ("stores.csv", csv_data.encode("utf-8"), "text/csv")},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["added"] == 1
+    pool = api_client.get("/api/v1/ozon/ck/shops", params={"keyword": "550002"}).json()
+    linked = next(shop for shop in pool["list"] if shop["clientId"] == "550002")
+    assert linked["shopName"] == "Batch CK Store"
+    assert linked["hasCookie"] is True
+    assert linked["ckStatus"] == "active"
+
+
+def test_due_scan_includes_expired_rows_and_passes_saved_credentials(db_session, monkeypatch):
+    k = OzonShopSessionKeeper()
+    shop = OzonSellerShop(
+        shop_name="Expired Retry", client_id="660009", profile_dir="/tmp/expired_660009",
+        cookie_header="__Secure-access-token=old; sc_company_id=660009",
+        storage_state_json='{"cookies":[]}', ck_status="expired", consecutive_fails=2,
+    )
+    db_session.add(shop)
+    db_session.commit()
+    captured = []
+
+    def fake_keepalive(payload, headless=True):
+        captured.append(payload)
+        return {"success": False, "ckStatus": "expired"}
+
+    monkeypatch.setattr(k, "keepalive_shop_sync", fake_keepalive)
+    result = k.check_due_shops_sync(limit=100, session=db_session)
+    assert result
+    retry = next(payload for payload in captured if payload["client_id"] == "660009")
+    assert retry["cookie_header"].startswith("__Secure-access-token=")
+    assert retry["storage_state_json"]
+
+
+def test_store_cookie_client_id_mismatch_is_rejected(api_client):
+    response = api_client.post("/api/stores", json={
+        "storeId": "550003", "alias": "Mismatch Store", "currency": "RUB",
+        "clientId": "550003", "apiKey": "mismatch-api-key", "authStatus": "active",
+        "cookieHeader": "__Secure-access-token=token; sc_company_id=999999",
+    })
+    assert response.status_code == 400
+    assert "与 Client-Id" in response.json()["detail"]
+
+
+def test_keeper_mocked_keepalive(db_session, monkeypatch):
+    k = OzonShopSessionKeeper()
+    shop = OzonSellerShop(
+        shop_name="MockShop",
+        client_id="660001",
+        profile_dir="/tmp/mock_660001",
+        cookie_header="__Secure-access-token=mock_old_token; sc_company_id=660001",
+        ck_status="renewing",
+    )
+    db_session.add(shop)
+    db_session.commit()
+
+    # 模拟 Playwright 上下文与页面行为
+    mock_page = AsyncMock()
+    mock_page.url = "https://seller.ozon.ru/app/dashboard/main?company_id=660001"
+    mock_page.goto = AsyncMock()
+    mock_page.wait_for_timeout = AsyncMock()
+    mock_page.evaluate = AsyncMock(return_value={"status": 200})
+
+    mock_context = AsyncMock()
+    mock_context.pages = [mock_page]
+    mock_context.new_page = AsyncMock(return_value=mock_page)
+    mock_context.cookies = AsyncMock(return_value=[
+        {"name": "__Secure-access-token", "value": "mock_new_token_666"},
+        {"name": "sc_company_id", "value": "660001"},
+    ])
+    mock_context.add_cookies = AsyncMock()
+    mock_context.storage_state = AsyncMock(return_value={"cookies": [], "origins": []})
+    mock_context.close = AsyncMock()
+
+    mock_chromium = AsyncMock()
+    mock_chromium.launch_persistent_context = AsyncMock(return_value=mock_context)
+
+    mock_playwright_instance = AsyncMock()
+    mock_playwright_instance.chromium = mock_chromium
+    mock_playwright_mgr = MagicMock()
+    mock_playwright_mgr.start = AsyncMock(return_value=mock_playwright_instance)
+
+    import playwright.async_api
+    from erp.modules.store import browser_engine
+
+    # This test drives the Chromium fallback path with mocked Playwright.
+    monkeypatch.setattr(browser_engine, "camoufox_launch_kwargs", lambda **_: None)
+    monkeypatch.setattr(playwright.async_api, "async_playwright", lambda: mock_playwright_mgr)
+
+    res = k.keepalive_shop_sync(shop.id, session=db_session)
+    assert res["success"] is True
+    assert res["ckStatus"] == "active"
+    assert res["sellerApiStatus"] == 200
+    mock_context.add_cookies.assert_awaited_once()
+    seeded = mock_context.add_cookies.await_args.args[0]
+    assert any(c["name"] == "__Secure-access-token" and c["value"] == "mock_old_token" for c in seeded)
+
+    db_session.refresh(shop)
+    assert shop.ck_status == "active"
+    assert "__Secure-access-token=mock_new_token_666" in shop.cookie_header
+    assert shop.last_keepalive_at is not None
+    assert shop.next_renew_at is not None
+
+
+def test_cookie_header_parser_checks_fixed_company_identity():
+    cookies = cookie_header_to_playwright_cookies(
+        "__Secure-access-token=abc; sc_company_id=660001; session_id=xyz", "660001"
+    )
+    assert {item["name"] for item in cookies} == {
+        "__Secure-access-token", "sc_company_id", "session_id"
+    }
+    assert all(item["domain"] == ".ozon.ru" for item in cookies)
+
+    import pytest
+    with pytest.raises(ValueError, match="sc_company_id"):
+        cookie_header_to_playwright_cookies(
+            "__Secure-access-token=abc; sc_company_id=660002", "660001"
+        )
+
+
+def test_keeper_does_not_report_success_when_seller_api_returns_challenge(db_session, monkeypatch):
+    k = OzonShopSessionKeeper()
+    shop = OzonSellerShop(
+        shop_name="ChallengeShop", client_id="660003",
+        profile_dir="/tmp/challenge_660003",
+        cookie_header="__Secure-access-token=challenge_token; sc_company_id=660003",
+        ck_status="renewing",
+    )
+    db_session.add(shop)
+    db_session.commit()
+
+    mock_page = AsyncMock()
+    mock_page.url = "https://seller.ozon.ru/app/dashboard/main?company_id=660003"
+    mock_page.goto = AsyncMock()
+    mock_page.wait_for_timeout = AsyncMock()
+    mock_page.evaluate = AsyncMock(return_value={"status": 403})
+    mock_context = AsyncMock()
+    mock_context.pages = [mock_page]
+    mock_context.new_page = AsyncMock(return_value=mock_page)
+    mock_context.add_cookies = AsyncMock()
+    mock_context.close = AsyncMock()
+    mock_chromium = AsyncMock()
+    mock_chromium.launch_persistent_context = AsyncMock(return_value=mock_context)
+    mock_playwright_instance = AsyncMock()
+    mock_playwright_instance.chromium = mock_chromium
+    mock_playwright_mgr = MagicMock()
+    mock_playwright_mgr.start = AsyncMock(return_value=mock_playwright_instance)
+    import playwright.async_api
+    from erp.modules.store import browser_engine
+
+    # Force the Chromium fallback so the mocked Playwright is exercised.
+    monkeypatch.setattr(browser_engine, "camoufox_launch_kwargs", lambda **_: None)
+    monkeypatch.setattr(playwright.async_api, "async_playwright", lambda: mock_playwright_mgr)
+
+    result = k.keepalive_shop_sync(shop.id, session=db_session)
+    assert result["success"] is False
+    assert "HTTP 403" in result["error"]
+    db_session.refresh(shop)
+    assert shop.ck_status == "renewing"
+    assert shop.last_keepalive_at is None
+
+
+def test_open_identity_browser_api_reports_shop_profile(api_client, db_session, monkeypatch):
+    shop = OzonSellerShop(
+        shop_name="IdentityShop", client_id="660004",
+        profile_dir="/tmp/identity_660004", ck_status="active",
+    )
+    db_session.add(shop)
+    db_session.commit()
+
+    def fake_open(shop_id):
+        return {"ok": True, "clientId": "660004", "profileDir": "/tmp/identity_660004"}
+
+    monkeypatch.setattr(keeper, "open_identity_browser", fake_open)
+    response = api_client.post(f"/api/v1/ozon/ck/shops/{shop.id}/identity-browser")
+    assert response.status_code == 200
+    assert response.json()["clientId"] == "660004"
+    assert response.json()["profileDir"] == "/tmp/identity_660004"
+
+
+def test_identity_login_and_code_commands(api_client, db_session, monkeypatch):
+    """点击登录：写入登录邮箱并入队 click_login；提交验证码入队 submit_code。"""
+    shop = OzonSellerShop(
+        shop_name="LoginShop", client_id="660005",
+        profile_dir="/tmp/login_660005", ck_status="expired",
+    )
+    db_session.add(shop)
+    db_session.commit()
+
+    queued: list[dict] = []
+    monkeypatch.setattr(keeper, "_queue_identity_command",
+                        lambda shop_id, command: (queued.append(command), {"ok": True, **command})[1])
+    monkeypatch.setattr(keeper, "identity_browser_status",
+                        lambda shop_id: {"running": True})
+
+    login = api_client.post(f"/api/v1/ozon/ck/shops/{shop.id}/identity-login",
+                            json={"email": "ozon@example.com"})
+    assert login.status_code == 200, login.text
+    db_session.refresh(shop)
+    assert shop.login_email == "ozon@example.com"
+    assert queued[-1]["action"] == "click_login"
+    assert queued[-1]["email"] == "ozon@example.com"
+
+    code = api_client.post(f"/api/v1/ozon/ck/shops/{shop.id}/identity-code",
+                           json={"code": "123456"})
+    assert code.status_code == 200, code.text
+    assert queued[-1] == {"action": "submit_code", "code": "123456"}
+
+    missing_email = api_client.post("/api/v1/ozon/ck/shops/999999/identity-login", json={})
+    assert missing_email.status_code == 404
+
+
+def test_identity_login_requires_open_browser(api_client, db_session):
+    """浏览器未打开时点击登录应返回 400，而不是静默失败。"""
+    shop = OzonSellerShop(
+        shop_name="LoginShop2", client_id="660006",
+        profile_dir="/tmp/login_660006", ck_status="expired", login_email="a@b.com",
+    )
+    db_session.add(shop)
+    db_session.commit()
+
+    from erp.modules.store import keeper as keeper_module
+    # 使用真实 keeper（未打开身份浏览器）
+    response = api_client.post(f"/api/v1/ozon/ck/shops/{shop.id}/identity-login", json={})
+    assert response.status_code == 400
+    assert "身份浏览器未打开" in response.json()["detail"]
+
+
+def test_shared_identity_browser_uses_account_profile_and_switches_shop(api_client, db_session, monkeypatch):
+    """多个 Client ID 共用一个登录会话，切店只入队一次导航命令。"""
+    from erp.modules.store.keeper import get_shared_profile_dir
+
+    anchor = OzonSellerShop(
+        shop_name="Shared Anchor", client_id="660010",
+        profile_dir="/tmp/identity_660010", login_email="shared@example.com",
+    )
+    target = OzonSellerShop(
+        shop_name="Shared Target", client_id="660011",
+        profile_dir="/tmp/identity_660011", login_email="shared@example.com",
+    )
+    db_session.add_all([anchor, target])
+    db_session.commit()
+
+    queued: list[dict] = []
+    monkeypatch.setattr(keeper, "_queue_identity_command",
+                        lambda shop_id, command: (queued.append((shop_id, command)), {"ok": True, **command})[1])
+    opened = api_client.post(f"/api/v1/ozon/ck/shops/{anchor.id}/shared-identity-browser")
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["shared"] is True
+    assert opened.json()["profileDir"] == get_shared_profile_dir("shared@example.com")
+
+    switched = api_client.post(
+        f"/api/v1/ozon/ck/shops/{anchor.id}/shared-identity-switch",
+        json={"targetShopId": target.id},
+    )
+    assert switched.status_code == 200, switched.text
+    assert queued[-1][0] == anchor.id
+    assert queued[-1][1]["action"] == "switch_shop"
+    assert queued[-1][1]["clientId"] == "660011"
+
+
+def test_shared_identity_switch_uses_running_account_anchor(api_client, db_session, monkeypatch):
+    """从同账号的另一家店铺发起切换时，命令仍进入已运行的共享会话。"""
+    from erp.modules.store.keeper import get_shared_profile_dir
+
+    anchor = OzonSellerShop(
+        shop_name="Running Anchor", client_id="660012",
+        profile_dir="/tmp/identity_660012",
+        login_email="same-account@example.com",
+    )
+    target = OzonSellerShop(
+        shop_name="Running Target", client_id="660013",
+        profile_dir="/tmp/identity_660013",
+        login_email="same-account@example.com",
+    )
+    db_session.add_all([anchor, target])
+    db_session.commit()
+
+    try:
+        with keeper._identity_lock:
+            keeper._identity_sessions[anchor.id] = {
+                "running": True,
+                "shared": True,
+                "shared_profile_dir": get_shared_profile_dir(anchor.login_email),
+                "anchor_shop_id": anchor.id,
+                "active_shop_id": anchor.id,
+                "active_client_id": anchor.client_id,
+            }
+        queued: list[tuple[int, dict]] = []
+        monkeypatch.setattr(
+            keeper,
+            "_queue_identity_command",
+            lambda shop_id, command: (queued.append((shop_id, command)), {"ok": True, **command})[1],
+        )
+
+        response = api_client.post(
+            f"/api/v1/ozon/ck/shops/{target.id}/shared-identity-switch",
+            json={"targetShopId": target.id},
+        )
+        assert response.status_code == 200, response.text
+        assert queued[-1][0] == anchor.id
+        assert queued[-1][1]["anchorShopId"] == anchor.id
+    finally:
+        with keeper._identity_lock:
+            keeper._identity_sessions.pop(anchor.id, None)
+
+
+def test_shared_identity_switch_command_updates_active_shop(monkeypatch):
+    """浏览器线程执行切店命令后，状态切到目标店铺并导航到目标 Client ID。"""
+    anchor_id = 901
+    target_id = 902
+    try:
+        with keeper._identity_lock:
+            keeper._identity_sessions[anchor_id] = {
+                "running": True,
+                "shared": True,
+                "active_shop_id": anchor_id,
+                "active_client_id": "660014",
+            }
+            keeper._identity_commands[anchor_id] = [{
+                "action": "switch_shop",
+                "targetShopId": target_id,
+                "clientId": "660015",
+                "shopName": "Command Target",
+            }]
+
+        class FakePage:
+            def __init__(self):
+                self.urls: list[str] = []
+
+            def goto(self, url, **_kwargs):
+                self.urls.append(url)
+
+        page = FakePage()
+        keeper._process_identity_commands(anchor_id, page)
+
+        status = keeper.identity_browser_status(anchor_id)
+        assert page.urls == [keeper._identity_target_url("660015")]
+        assert status["currentShopId"] == target_id
+        assert status["currentClientId"] == "660015"
+        assert status["verified"] is False
+    finally:
+        with keeper._identity_lock:
+            keeper._identity_sessions.pop(anchor_id, None)
+            keeper._identity_commands.pop(anchor_id, None)
+
+
+def test_shared_identity_switch_rejects_missing_client_id(api_client, db_session):
+    """目标店铺没有 Client ID 时，不应向浏览器线程发送切店命令。"""
+    anchor = OzonSellerShop(
+        shop_name="No Client Anchor", client_id="660016",
+        profile_dir="/tmp/identity_660016",
+        login_email="no-client@example.com",
+    )
+    target = OzonSellerShop(
+        shop_name="No Client Target", client_id="",
+        profile_dir="/tmp/identity_no_client",
+        login_email="no-client@example.com",
+    )
+    db_session.add_all([anchor, target])
+    db_session.commit()
+
+    response = api_client.post(
+        f"/api/v1/ozon/ck/shops/{anchor.id}/shared-identity-switch",
+        json={"targetShopId": target.id},
+    )
+    assert response.status_code == 400
+    assert "Client ID" in response.json()["detail"]
+
+
+def test_mail_code_config_masks_and_encrypts_password(api_client, monkeypatch, tmp_path):
+    """接码邮箱配置：授权码加密存储，接口只回掩码。"""
+    from erp.modules.store import mail_code
+
+    monkeypatch.setattr(mail_code, "CONFIG_PATH", tmp_path / "verification_mail.json")
+
+    saved = api_client.put("/api/v1/ozon/mail-code/config", json={
+        "enabled": True, "imap_host": "imap.example.com", "imap_port": 993,
+        "username": "ozon-inbox@example.com", "password": "secret-授权码",
+        "folder": "INBOX", "sender_contains": "ozon",
+    })
+    assert saved.status_code == 200, saved.text
+    data = saved.json()
+    assert data["password"] == "******"
+    assert data["hasPassword"] is True
+    assert data["imap_host"] == "imap.example.com"
+
+    raw = (tmp_path / "verification_mail.json").read_text(encoding="utf-8")
+    assert "secret-授权码" not in raw  # 明文不落盘
+    assert mail_code._decrypted_password(mail_code._load_raw()) == "secret-授权码"
+
+    # 掩码回写不应覆盖已保存密码
+    api_client.put("/api/v1/ozon/mail-code/config", json={"password": "******", "enabled": False})
+    assert mail_code._decrypted_password(mail_code._load_raw()) == "secret-授权码"
+
+    cfg = api_client.get("/api/v1/ozon/mail-code/config").json()
+    assert cfg["password"] == "******"
+
+
+def test_mail_code_pickup_mode(api_client, monkeypatch, tmp_path):
+    """取件链接模式：从 HTTP 接口读取已提取好的验证码。"""
+    from erp.modules.store import mail_code
+
+    monkeypatch.setattr(mail_code, "CONFIG_PATH", tmp_path / "verification_mail.json")
+
+    saved = api_client.put("/api/v1/ozon/mail-code/config", json={
+        "enabled": True, "mode": "pickup",
+        "pickup_url": "https://pickup.example.com/api/TOKEN",
+    })
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["mode"] == "pickup"
+    assert saved.json()["pickup_url"] == "https://pickup.example.com/api/TOKEN"
+
+    payload = {
+        "email": "ozon@example.com",
+        "count": 2,
+        "mails": [
+            {"subject": "Ozon 登录验证码", "from": "no-reply@ozon.ru",
+             "time": "2026-10-09 10:00:00", "codes": ["512749"]},
+            {"subject": "其他", "from": "x@y.z", "time": "2026-10-09 09:00:00", "codes": []},
+        ],
+    }
+
+    class FakeResp:
+        def __init__(self, body): self._body = body
+        def read(self): return self._body
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    monkeypatch.setattr(
+        mail_code.urllib.request, "urlopen",
+        lambda req, timeout=15: FakeResp(json.dumps(payload).encode("utf-8")),
+    )
+
+    test = api_client.post("/api/v1/ozon/mail-code/test")
+    assert test.status_code == 200, test.text
+    assert test.json()["mode"] == "pickup"
+    assert test.json()["email"] == "ozon@example.com"
+
+    latest = api_client.get("/api/v1/ozon/mail-code/latest")
+    assert latest.status_code == 200
+    assert latest.json()["found"] is True
+    assert latest.json()["code"] == "512749"
+
+
+def test_mail_code_extract_and_fetch(monkeypatch, tmp_path):
+    """从模拟邮箱读取并发中提取 Ozon 验证码。"""
+    from email.mime.text import MIMEText
+    from erp.modules.store import mail_code
+
+    monkeypatch.setattr(mail_code, "CONFIG_PATH", tmp_path / "verification_mail.json")
+    mail_code.save_mail_config({
+        "enabled": True, "mode": "imap",
+        "imap_host": "imap.example.com", "imap_port": 993,
+        "username": "inbox@example.com", "password": "auth-code",
+        "sender_contains": "ozon", "code_regex": r"\b(\d{6})\b",
+    })
+
+    msg = MIMEText("您的验证码是 654321，请勿泄露。", "plain", "utf-8")
+    msg["From"] = "no-reply@ozon.ru"
+    msg["Subject"] = "Ozon verification code"
+    msg["Date"] = "Wed, 09 Oct 2026 10:00:00 +0300"
+    raw = msg.as_bytes()
+
+    class FakeIMAP:
+        def __init__(self, *a, **k): pass
+        def login(self, u, p):
+            assert u == "inbox@example.com" and p == "auth-code"
+        def select(self, folder, readonly=True):
+            return ("OK", [b"1"])
+        def search(self, charset, criteria):
+            return ("OK", [b"1"])
+        def fetch(self, msg_id, spec):
+            return ("OK", [(b"1 (RFC822)", raw)])
+        def logout(self): pass
+
+    monkeypatch.setattr(mail_code.imaplib, "IMAP4_SSL", lambda *a, **k: FakeIMAP())
+
+    result = mail_code.fetch_latest_code(since_seconds=3600)
+    assert result["found"] is True
+    assert result["code"] == "654321"
+
+    # 未配置邮箱时自检报错
+    monkeypatch.setattr(mail_code, "CONFIG_PATH", tmp_path / "missing.json")
+    import pytest
+    with pytest.raises(mail_code.MailCodeError):
+        mail_code.test_mail_connection()
+
+
+def test_browser_engine_kwargs_and_profile_dir(monkeypatch, tmp_path):
+    """CaMoufox 引擎封装：能找到内核时给出显式 executable_path + ff_version。"""
+    from erp.modules.store import browser_engine
+
+    exe = tmp_path / "camoufox.exe"
+    exe.write_bytes(b"stub")
+    (tmp_path / "version.json").write_text('{"version":"135.0.1","release":"beta.24"}', encoding="utf-8")
+    monkeypatch.setattr(browser_engine, "find_camoufox_exe", lambda: str(exe))
+
+    kwargs = browser_engine.camoufox_launch_kwargs(headless=True)
+    assert kwargs is not None
+    assert kwargs["executable_path"] == str(exe)
+    assert kwargs["ff_version"] == 135
+    assert kwargs["headless"] is True
+
+    assert browser_engine.camoufox_profile_dir("/data/shop_1").replace("\\", "/").endswith("shop_1_cf")
+
+    # 找不到内核时明确返回 None，调用方回退 Chromium
+    monkeypatch.setattr(browser_engine, "find_camoufox_exe", lambda: "")
+    assert browser_engine.camoufox_launch_kwargs(headless=True) is None

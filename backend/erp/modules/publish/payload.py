@@ -49,7 +49,7 @@ _ATTR_NAME_SYNONYMS = {
     '风格': ['стиль', 'style'],
     '图案': ['узор', 'pattern', 'рисунок'],
     '性别': ['пол', 'gender'],
-    '包装数量': ['количество в упаковке', 'package quantity', 'комплектация'],
+    '包装数量': ['количество в упаковке', 'package quantity'],
     '目的年龄': ['возраст', 'age', 'целевой возраст'],
     '目标受众': ['целевая аудитория', 'target audience'],
     '保修期': ['гарантия', 'warranty', 'гарантийный срок'],
@@ -544,8 +544,10 @@ def match_attributes_by_name(product, schema=None, resolve_large_dictionaries=Tr
                     attr['sourceValue'] = src_value
                     if matched_attr.get('is_collection') or len(matched_ids) > 1:
                         attr['dictionary_value_ids'] = matched_ids
+                        attr['values'] = [{'dictionary_value_id': vid} for vid in matched_ids]
                     else:
                         attr['dictionary_value_id'] = matched_ids[0]
+                        attr['values'] = [{'dictionary_value_id': matched_ids[0]}]
                     attr.pop('value', None)
                     print(f'[属性匹配] 匹配成功: "{src_name}" → id={attr_id}, dict_ids={matched_ids}')
                     matched_count += 1
@@ -594,7 +596,15 @@ def build_ozon_attributes(product_attrs):
         item = {'id': attr['id'], 'values': []}
 
         nested_values = attr.get('values')
-        if isinstance(nested_values, list):
+        dict_value_ids = attr.get('dictionary_value_ids')
+        if not dict_value_ids and attr.get('dictionary_value_id'):
+            dict_value_ids = [attr['dictionary_value_id']]
+
+        if dict_value_ids:
+            for vid in dict_value_ids:
+                if vid:
+                    item['values'].append({'dictionary_value_id': vid})
+        elif isinstance(nested_values, list) and nested_values:
             for v in nested_values:
                 if not isinstance(v, dict):
                     continue
@@ -602,16 +612,8 @@ def build_ozon_attributes(product_attrs):
                     item['values'].append({'dictionary_value_id': v['dictionary_value_id']})
                 elif v.get('value'):
                     item['values'].append({'value': str(v['value'])})
-        else:
-            dict_value_ids = attr.get('dictionary_value_ids')
-            if isinstance(dict_value_ids, list) and len(dict_value_ids) > 0:
-                for vid in dict_value_ids:
-                    if vid:
-                        item['values'].append({'dictionary_value_id': vid})
-            elif attr.get('dictionary_value_id'):
-                item['values'].append({'dictionary_value_id': attr['dictionary_value_id']})
-            elif attr.get('value'):
-                item['values'].append({'value': str(attr['value'])})
+        elif attr.get('value'):
+            item['values'].append({'value': str(attr['value'])})
 
         if item['values']:
             target = by_id.setdefault(item['id'], {'id': item['id'], 'values': []})
@@ -1438,7 +1440,30 @@ def _inject_merge_code_to_model_attr(attrs, merge_code):
     return result
 
 
-def _inject_product_video_attributes(attrs, product):
+def _format_ozon_hashtags(tags):
+    if not tags:
+        return ""
+    if isinstance(tags, (list, tuple, set)):
+        items = list(tags)
+    elif isinstance(tags, str):
+        items = tags.replace('\n', ' ').replace('，', ',').split(',') if ',' in tags else tags.split()
+    else:
+        items = [str(tags)]
+
+    formatted = []
+    for item in items:
+        raw = str(item or '').strip()
+        if not raw:
+            continue
+        for token in raw.split():
+            clean = token.strip().lstrip('#').replace(' ', '_').replace('-', '_').strip('_')
+            if clean:
+                formatted.append('#' + clean)
+
+    return ' '.join(list(dict.fromkeys(formatted))[:30])
+
+
+def _inject_product_video_attributes(attrs, product, schema=None):
     """Rebuild Ozon video attributes from ERP's canonical video fields（旧 1931-1961）。"""
     attrs = [dict(attr) for attr in attrs if isinstance(attr, dict)] if isinstance(attrs, list) else []
     video_attr_ids = {'21845', '21841', '21837', '22273'}
@@ -1460,6 +1485,21 @@ def _inject_product_video_attributes(attrs, product):
     description_videos = list(dict.fromkeys(
         value for value in description_videos if value and value != cover
     ))[:5]
+
+    is_col_21841 = None
+    if schema:
+        try:
+            desc_cat = product.get('descriptionCategoryId')
+            t_id = product.get('typeId')
+            cat_attrs = _get_bilingual_category_attributes(schema, desc_cat, t_id)
+            target = next((a for a in cat_attrs if str(a.get('id')) == '21841'), None)
+            if target:
+                is_col_21841 = bool(target.get('is_collection'))
+        except Exception:
+            pass
+
+    if is_col_21841 is False and len(description_videos) > 1:
+        description_videos = description_videos[:1]
 
     if cover:
         attrs.append({'id': 21845, 'values': [{'value': cover}]})
@@ -1749,7 +1789,7 @@ def build_ozon_product_item(product, store_id=None, schema=None, currency_code=N
     product_attrs = product.get('attributes', [])
     product_attrs = list(product_attrs) if isinstance(product_attrs, list) else []
     product_attrs = _inject_merge_code_to_model_attr(product_attrs, product.get('mergeCode', ''))
-    product_attrs = _inject_product_video_attributes(product_attrs, product)
+    product_attrs = _inject_product_video_attributes(product_attrs, product, schema=schema)
     # 型号名等西里尔文专用属性不能带中文，否则 Ozon 判
     # BR_chinese_hieroglyphs_in_attribute 直接打回（实测于真实店铺）。
     product_attrs = _latinize_cyrillic_only_attrs(product_attrs)
@@ -1780,14 +1820,19 @@ def build_ozon_product_item(product, store_id=None, schema=None, currency_code=N
         existing_attr_ids.add(4191)
 
     # 4. 属性 23171: 标签 / hashtags
+    # Ozon 规范：每个标签必须以 # 开头，内部不能有空格（下划线连接），标签间以空格分隔
+    for attr in product_attrs:
+        if isinstance(attr, dict) and attr.get('id') == 23171:
+            raw_v = attr.get('value') or (attr.get('values') and attr['values'][0].get('value')) or ''
+            formatted = _format_ozon_hashtags(raw_v)
+            attr['value'] = formatted
+            attr['values'] = [{'value': formatted}]
+
     tags_val = product.get('hashtags') or product.get('tags') or product.get('tagList')
     if tags_val and 23171 not in existing_attr_ids:
-        if isinstance(tags_val, (list, tuple)):
-            tag_text = ' '.join(str(t).strip() for t in tags_val if str(t).strip())
-        else:
-            tag_text = str(tags_val).strip()
+        tag_text = _format_ozon_hashtags(tags_val)
         if tag_text:
-            product_attrs.append({'id': 23171, 'name': 'Хештеги', 'value': tag_text})
+            product_attrs.append({'id': 23171, 'name': 'Хештеги', 'value': tag_text, 'values': [{'value': tag_text}]})
             existing_attr_ids.add(23171)
 
     # 5. 属性 9048: 型号名（纯西里尔/拉丁字符）

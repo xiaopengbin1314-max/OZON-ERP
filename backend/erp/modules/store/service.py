@@ -8,21 +8,22 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from ...shared.security import decrypt_secret, encrypt_secret
-from .models import Store
+from .keeper import get_default_profile_dir, keeper
+from .models import OzonSellerShop, Store
 
 
 class StoreError(ValueError):
     """业务错误，router 层转为 HTTP 4xx。"""
 
 
-def store_dict(store: Store, mask_key: bool = True) -> dict[str, Any]:
+def store_dict(store: Store, mask_key: bool = True, ck_status: str | None = None) -> dict[str, Any]:
     """行转前端字典：布尔/驼峰转换 + api_key 掩码（与旧响应结构一致）。"""
     data = {
         "id": store.id,
@@ -33,6 +34,7 @@ def store_dict(store: Store, mask_key: bool = True) -> dict[str, Any]:
         "notifyOn": bool(store.notify_on),
         "authType": "API授权" if store.auth_type == "api" else "Cookie授权",
         "authStatus": store.auth_status,
+        "ckStatus": ck_status or "已失效",
         "authTime": store.auth_time,
         "todayLimit": store.today_limit,
         "keyExpiresAt": store.key_expires_at,
@@ -71,6 +73,25 @@ def find_by_store_id(session: Session, store_id: Any) -> Store | None:
     if store_id in (None, ""):
         return None
     return session.scalar(select(Store).where(Store.store_id == str(store_id).strip()))
+
+
+def ck_status_by_client_ids(session: Session, client_ids: list[str]) -> dict[str, str]:
+    """Return effective CK state for each Client ID, independent from API-key status."""
+    ids = {str(item).strip() for item in client_ids if str(item or "").strip()}
+    if not ids:
+        return {}
+    rows = session.scalars(select(OzonSellerShop).where(OzonSellerShop.client_id.in_(ids))).all()
+    return {
+        row.client_id: "有效" if row.ck_status == "active" else "已失效"
+        for row in rows
+    }
+
+
+def ck_status_for_store(session: Session, store: Store) -> str:
+    """Look up the CK health flag using Client ID, never the unrelated Ozon store ID."""
+    if not store.client_id:
+        return "已失效"
+    return ck_status_by_client_ids(session, [store.client_id]).get(store.client_id, "已失效")
 
 
 def resolve_store(session: Session, store_ref: Any) -> Store | None:
@@ -140,6 +161,9 @@ def create_store(session: Session, **kwargs: Any) -> Store:
     )
     session.add(store)
     session.flush()
+    cookie_header = str(kwargs.get("cookie_header") or "").strip()
+    if cookie_header:
+        upsert_seller_shop_cookie(session, store, cookie_header)
     return store
 
 
@@ -181,6 +205,9 @@ def update_store(session: Session, store_pk: int, updates: dict[str, Any]) -> St
         else:
             setattr(store, field, value)
     session.flush()
+    cookie_header = str(updates.get("cookie_header") or "").strip()
+    if cookie_header:
+        upsert_seller_shop_cookie(session, store, cookie_header)
     return store
 
 
@@ -330,7 +357,7 @@ def count_stores(session: Session) -> int:
 def import_stores(session: Session, rows: list[dict[str, Any]]) -> dict[str, Any]:
     """批量导入店铺（对应 BCS“批量导入店铺”）。
 
-    每行字段：name（店铺名称）/ clientId / apiKey / currency（留空按 RUB）。
+    每行字段：name（店铺名称）/ clientId / apiKey / currency（留空按 RUB）/ cookieHeader（可选）。
     Client ID 已存在则用文件信息覆盖（与 BCS 语义一致）；逐行校验，失败不中断其余。
     这里只做本地入库，不逐家调用 Ozon 校验（避免批量时外部依赖拖慢/失败）。
     """
@@ -341,6 +368,7 @@ def import_stores(session: Session, rows: list[dict[str, Any]]) -> dict[str, Any
         client_id = str(row.get("clientId") or "").strip()
         api_key = str(row.get("apiKey") or "").strip()
         currency = str(row.get("currency") or "").strip().upper() or "RUB"
+        cookie_header = str(row.get("cookieHeader") or "").strip()
         if not name:
             failed.append({"row": index, "reason": "店铺名称为空"})
             continue
@@ -350,6 +378,15 @@ def import_stores(session: Session, rows: list[dict[str, Any]]) -> dict[str, Any
         if not api_key:
             failed.append({"row": index, "reason": "API Key 为空"})
             continue
+        if cookie_header and "__Secure-access-token=" not in cookie_header:
+            failed.append({"row": index, "reason": "Cookie 缺少 __Secure-access-token"})
+            continue
+        if cookie_header:
+            import re
+            company_match = re.search(r"(?:^|;\s*)sc_company_id=([^;]+)", cookie_header)
+            if company_match and company_match.group(1).strip() != client_id:
+                failed.append({"row": index, "reason": "Cookie 的 sc_company_id 与 Client ID 不一致"})
+                continue
         existing = find_by_store_id(session, client_id)
         try:
             if existing:
@@ -358,18 +395,57 @@ def import_stores(session: Session, rows: list[dict[str, Any]]) -> dict[str, Any
                 existing.client_id = client_id
                 existing.api_key = encrypt_secret(api_key)
                 existing.auth_status = "active"
+                store = existing
                 updated += 1
             else:
-                session.add(Store(
+                store = Store(
                     store_id=client_id, alias=name, currency=currency, store_group="默认",
                     auth_type="api", client_id=client_id, api_key=encrypt_secret(api_key),
                     auth_status="active", today_limit=0,
-                ))
+                )
+                session.add(store)
                 added += 1
             session.flush()
+            if cookie_header:
+                upsert_seller_shop_cookie(session, store, cookie_header)
         except Exception as exc:  # noqa: BLE001
             failed.append({"row": index, "reason": str(exc)[:150]})
     return {"added": added, "updated": updated, "failed": failed}
+
+
+def upsert_seller_shop_cookie(session: Session, store: Store, cookie_header: str) -> OzonSellerShop:
+    """按官方店铺 Client ID 将 CK 写入对应保活池记录，避免建立重复的身份映射。"""
+    client_id = str(store.client_id or store.store_id or "").strip()
+    if not client_id:
+        raise StoreError("保存卖家 Cookie 前需要填写 Client-Id")
+    cookie = cookie_header.strip()
+    if "__Secure-access-token=" not in cookie:
+        raise StoreError("Cookie 缺少 __Secure-access-token，未写入 CK 保活池")
+
+    import re
+    company_match = re.search(r"(?:^|;\s*)sc_company_id=([^;]+)", cookie)
+    if company_match and company_match.group(1).strip() != client_id:
+        raise StoreError(f"Cookie 的 sc_company_id ({company_match.group(1).strip()}) 与 Client-Id ({client_id}) 不一致")
+
+    shop = session.scalar(select(OzonSellerShop).where(OzonSellerShop.client_id == client_id))
+    now = datetime.now()
+    if shop is None:
+        shop = OzonSellerShop(
+            shop_name=store.alias or f"Shop-{client_id}",
+            client_id=client_id,
+            api_key=store.api_key or "",
+            profile_dir=get_default_profile_dir(client_id),
+        )
+        session.add(shop)
+    shop.shop_name = store.alias or shop.shop_name
+    shop.cookie_header = cookie
+    shop.ck_status = "active"
+    shop.consecutive_fails = 0
+    shop.last_keepalive_at = now
+    shop.next_renew_at = now + timedelta(minutes=75)
+    shop.last_error_msg = None
+    session.flush()
+    return shop
 
 
 def _remain(section: Any) -> int | None:
@@ -474,3 +550,155 @@ def fetch_store_metrics(session: Session, store_pk: int) -> dict[str, Any]:
     store.metrics_error = "; ".join(f"{key}: {value}" for key, value in errors.items()) or None
     session.flush()
     return store_dict(store)
+
+
+# ============================================================================
+# Ozon 卖家 CK 保活池 (OzonSellerShop) 服务方法
+# ============================================================================
+
+
+def seller_shop_dict(shop: OzonSellerShop, mask_key: bool = True) -> dict[str, Any]:
+    has_ck = bool(shop.cookie_header and "__Secure-access-token" in shop.cookie_header)
+    cookie_preview = ""
+    if shop.cookie_header:
+        cookie_preview = shop.cookie_header[:45] + ("..." if len(shop.cookie_header) > 45 else "")
+    return {
+        "id": shop.id,
+        "shopName": shop.shop_name,
+        "clientId": shop.client_id,
+        "hasApiKey": bool(shop.api_key),
+        "apiKey": "******" if (mask_key and shop.api_key) else shop.api_key,
+        "warehouseId": shop.warehouse_id,
+        "hasCookie": has_ck,
+        "cookiePreview": cookie_preview,
+        "profileDir": shop.profile_dir,
+        "proxyUrl": shop.proxy_url,
+        "loginEmail": shop.login_email,
+        "ckStatus": shop.ck_status,
+        "consecutiveFails": shop.consecutive_fails,
+        "lastKeepaliveAt": shop.last_keepalive_at.isoformat(sep=" ", timespec="seconds") if shop.last_keepalive_at else None,
+        "nextRenewAt": shop.next_renew_at.isoformat(sep=" ", timespec="seconds") if shop.next_renew_at else None,
+        "lastErrorMsg": shop.last_error_msg,
+        "createdAt": shop.created_at.isoformat(sep=" ", timespec="seconds") if shop.created_at else None,
+        "updatedAt": shop.updated_at.isoformat(sep=" ", timespec="seconds") if shop.updated_at else None,
+    }
+
+
+def list_seller_shops(
+    session: Session,
+    ck_status: str | None = None,
+    keyword: str | None = None,
+) -> list[OzonSellerShop]:
+    stmt = select(OzonSellerShop).order_by(OzonSellerShop.id.asc())
+    if ck_status:
+        stmt = stmt.where(OzonSellerShop.ck_status == ck_status)
+    if keyword:
+        like = f"%{keyword.strip()}%"
+        stmt = stmt.where(
+            (OzonSellerShop.shop_name.ilike(like)) | (OzonSellerShop.client_id.ilike(like))
+        )
+    return list(session.scalars(stmt).all())
+
+
+def create_seller_shop(
+    session: Session,
+    *,
+    shop_name: str,
+    client_id: str,
+    api_key: str = "",
+    warehouse_id: str | None = None,
+    proxy_url: str | None = None,
+    profile_dir: str | None = None,
+    cookie_header: str | None = None,
+    login_email: str | None = None,
+) -> OzonSellerShop:
+    cid = str(client_id).strip()
+    if not cid:
+        raise StoreError("店铺 Client ID (Company ID) 不能为空")
+    existing = session.scalar(select(OzonSellerShop).where(OzonSellerShop.client_id == cid))
+    if existing:
+        raise StoreError(f"Client ID {cid} 已在保活池中存在（对应店铺：{existing.shop_name}）")
+
+    from datetime import timedelta
+    p_dir = profile_dir or get_default_profile_dir(cid)
+    has_valid_ck = bool(cookie_header and "__Secure-access-token" in cookie_header)
+    shop = OzonSellerShop(
+        shop_name=shop_name.strip() or f"Shop-{cid}",
+        client_id=cid,
+        api_key=api_key.strip(),
+        warehouse_id=warehouse_id.strip() if warehouse_id else None,
+        proxy_url=proxy_url.strip() if proxy_url else None,
+        profile_dir=p_dir,
+        cookie_header=cookie_header.strip() if cookie_header else None,
+        login_email=login_email.strip() if login_email else None,
+        ck_status="active" if has_valid_ck else "renewing",
+        last_keepalive_at=datetime.now() if has_valid_ck else None,
+        next_renew_at=datetime.now() + timedelta(minutes=75) if has_valid_ck else None,
+    )
+    session.add(shop)
+    session.flush()
+    return shop
+
+
+def update_seller_shop(
+    session: Session,
+    shop_id: int,
+    updates: dict[str, Any],
+) -> OzonSellerShop:
+    from datetime import timedelta
+    shop = session.get(OzonSellerShop, shop_id)
+    if not shop:
+        raise StoreError("保活店铺不存在")
+
+    if "shopName" in updates and updates["shopName"]:
+        shop.shop_name = str(updates["shopName"]).strip()
+    if "apiKey" in updates and updates["apiKey"] != "******":
+        shop.api_key = str(updates["apiKey"]).strip()
+    if "warehouseId" in updates:
+        shop.warehouse_id = str(updates["warehouseId"]).strip() if updates["warehouseId"] else None
+    if "proxyUrl" in updates:
+        shop.proxy_url = str(updates["proxyUrl"]).strip() if updates["proxyUrl"] else None
+    if "profileDir" in updates and updates["profileDir"]:
+        shop.profile_dir = str(updates["profileDir"]).strip()
+    if "loginEmail" in updates:
+        shop.login_email = str(updates["loginEmail"]).strip() if updates["loginEmail"] else None
+    if "ckStatus" in updates and updates["ckStatus"]:
+        shop.ck_status = str(updates["ckStatus"]).strip()
+    if "cookieHeader" in updates:
+        ck = str(updates["cookieHeader"]).strip()
+        shop.cookie_header = ck or None
+        if ck and "__Secure-access-token" in ck:
+            shop.ck_status = "active"
+            shop.consecutive_fails = 0
+            shop.last_keepalive_at = datetime.now()
+            shop.next_renew_at = datetime.now() + timedelta(minutes=75)
+            shop.last_error_msg = None
+
+    session.flush()
+    return shop
+
+
+def delete_seller_shop(session: Session, shop_id: int) -> bool:
+    shop = session.get(OzonSellerShop, shop_id)
+    if not shop:
+        return False
+    session.delete(shop)
+    session.flush()
+    return True
+
+
+def get_seller_shop_stats(session: Session) -> dict[str, Any]:
+    shops = session.scalars(select(OzonSellerShop)).all()
+    total = len(shops)
+    active = sum(1 for s in shops if s.ck_status == "active")
+    renewing = sum(1 for s in shops if s.ck_status == "renewing")
+    expired = sum(1 for s in shops if s.ck_status == "expired")
+    upcoming = [s.next_renew_at for s in shops if s.next_renew_at and s.ck_status == "active"]
+    next_renew = min(upcoming).isoformat(sep=" ", timespec="seconds") if upcoming else None
+    return {
+        "total": total,
+        "active": active,
+        "renewing": renewing,
+        "expired": expired,
+        "nextRenewAt": next_renew,
+    }

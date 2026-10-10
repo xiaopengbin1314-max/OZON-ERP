@@ -12,7 +12,11 @@ from fastapi.staticfiles import StaticFiles
 from .core.config import APP_VERSION, FRONTEND_DIST_DIR, UPLOAD_DIR
 from .core.database import session_scope
 from .core.jobs import jobs
+from .capabilities.bootstrap import bootstrap_capabilities
 from .modules.registry import get_modules
+
+# 能力层（生图 / 文案 / 卖家精灵）显式白名单注册：可在系统状态页查看真实健康探测。
+bootstrap_capabilities()
 
 app = FastAPI(title="GeekOzon ERP", version=APP_VERSION)
 modules = get_modules()
@@ -48,6 +52,25 @@ def _start_publish_poller() -> None:
             time.sleep(60)
 
     threading.Thread(target=_loop, name="publish-poller", daemon=True).start()
+
+
+@app.on_event("startup")
+def _start_ck_keeper_poller() -> None:
+    """后台定时静默检查 Ozon 卖家 CK 保活池中到达续约期的店铺（按 75 分钟周期主动续期）。"""
+    import threading
+    import time
+
+    def _loop() -> None:
+        time.sleep(45)
+        while True:
+            try:
+                from .modules.store.keeper import keeper
+                keeper.check_due_shops_sync(limit=5)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[CK保活守护] 本轮扫描失败: {exc}")
+            time.sleep(60)
+
+    threading.Thread(target=_loop, name="ozon-ck-keeper", daemon=True).start()
 
 # 浏览器扩展（MV3）与本地开发前端均从不同 origin 直连，沿用旧后端的全放行策略
 app.add_middleware(

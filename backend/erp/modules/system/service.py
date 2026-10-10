@@ -11,6 +11,7 @@ from typing import Any
 from ...core.config import APP_NAME, APP_VERSION
 from ...core.database import ping
 from ...core.jobs import jobs
+from ...capabilities.registry import capability_catalog, capability_summary
 
 # 八大核心引擎静态配置与契约元数据
 CORE_ENGINES_SPEC: list[dict[str, Any]] = [
@@ -438,9 +439,18 @@ def get_system_capabilities() -> dict[str, Any]:
         "worker_executors_count": total_executors,
     }
 
+    # 能力层：真实健康探测结果（不允许静态写 running）
+    capabilities = capability_catalog(probe=True)
+    capability_overview = capability_summary(capabilities)
+    microkernel_status["registered_capabilities_count"] = capability_overview["total"]
+    microkernel_status["capabilities_ready"] = capability_overview["ready"]
+    microkernel_status["capabilities_unconfigured"] = capability_overview["unconfigured"]
+
     return {
         "microkernel": microkernel_status,
         "engines": engines,
+        "capabilities": capabilities,
+        "capability_summary": capability_overview,
         "topology": SYSTEM_TOPOLOGY,
         "extension_spec": EXTENSION_SPEC,
     }

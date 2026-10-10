@@ -1,0 +1,1499 @@
+"""Ozon 卖家后台 Cookie 自动保活引擎 (OzonShopSessionKeeper)
+
+基于微软开源 Playwright Chromium 原生独立目录隔离机制：
+1. 彻底拒绝收费指纹浏览器（HubStudio/AdsPower 等），单店专属沙箱目录物理级隔离；
+2. 严格在会话“存活”期间（第 70-80 分钟）主动刷新置换 Token，杜绝 120 分钟硬过期；
+3. 保活时异步唤醒独立沙箱 ~8 秒，获取 5 域全量 Cookie 与 StorageState 后立刻关闭释放内存，平时内存占用为 0；
+4. 提供 Token 租借中心 (lease) 与故障熔断上报 (report_fail)。
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import random
+import re
+import threading
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from ...core.config import DATA_DIR
+from ...core.database import session_scope
+from . import browser_engine
+from .models import OzonSellerShop, Store
+
+logger = logging.getLogger("erp.store.keeper")
+
+OZON_PROFILES_DIR = Path(os.getenv("OZON_PROFILES_DIR", DATA_DIR / "ozon_profiles"))
+OZON_PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+
+_LEASE_LOCK = threading.Lock()
+_LAST_LEASE_INDEX = 0
+
+
+def get_default_profile_dir(client_id: str) -> str:
+    """获取店铺专属持久化沙箱目录绝对路径。"""
+    clean_id = str(client_id).strip()
+    shop_dir = OZON_PROFILES_DIR / f"shop_{clean_id}"
+    shop_dir.mkdir(parents=True, exist_ok=True)
+    return str(shop_dir.resolve())
+
+
+def get_shared_profile_dir(login_email: str = "") -> str:
+    """Return one stable browser profile for an Ozon login account.
+
+    Ozon companies under one login must share the browser's cookies and SSO
+    state.  The email is only used as a local, non-reversible directory key;
+    the actual login state remains in the browser profile.
+    """
+    identity = str(login_email or "default").strip().lower() or "default"
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+    profile = OZON_PROFILES_DIR / f"shared_{digest}"
+    profile.mkdir(parents=True, exist_ok=True)
+    return str(profile.resolve())
+
+
+def cookie_header_to_playwright_cookies(cookie_header: str, client_id: str) -> list[dict[str, Any]]:
+    """Convert a pasted seller Cookie header to Playwright cookie records."""
+    cookies: list[dict[str, Any]] = []
+    for part in cookie_header.split(";"):
+        name, separator, value = part.strip().partition("=")
+        if not separator or not name:
+            continue
+        cookies.append({
+            "name": name,
+            "value": value,
+            "domain": ".ozon.ru",
+            "path": "/",
+            "secure": True,
+            "httpOnly": name.startswith("__Secure-") or name.startswith("__Host-"),
+            "sameSite": "Lax",
+        })
+    if not any(cookie["name"] == "__Secure-access-token" for cookie in cookies):
+        raise ValueError(f"店铺 {client_id} 的 Cookie 缺少 __Secure-access-token，无法初始化卖家登录态")
+    company_id = next((c["value"] for c in cookies if c["name"] == "sc_company_id"), None)
+    if company_id and company_id != str(client_id):
+        raise ValueError(f"Cookie 的 sc_company_id ({company_id}) 与店铺 Client ID ({client_id}) 不一致")
+    return cookies
+
+
+class OzonShopSessionKeeper:
+    """Ozon 卖家后台会话集中保活与 Token 分发总控。"""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._sync_lock = threading.RLock()
+        self._identity_lock = threading.RLock()
+        self._identity_sessions: dict[int, dict[str, Any]] = {}
+        # 身份浏览器命令队列：API 线程写入，浏览器线程轮询执行（点击登录/填邮箱/填码）
+        self._identity_commands: dict[int, list[dict[str, Any]]] = {}
+        self._last_finalize_ok = False
+
+    def identity_browser_status(self, shop_id: int) -> dict[str, Any]:
+        with self._identity_lock:
+            state = self._identity_sessions.get(shop_id, {})
+            return {
+                "running": bool(state.get("running")),
+                "verified": bool(state.get("verified")),
+                "sellerApiStatus": state.get("seller_api_status"),
+                "sellerVariants": state.get("seller_variants"),
+                "sellerTotal": state.get("seller_total"),
+                "message": state.get("message") or "",
+                "startedAt": state.get("started_at") or "",
+                "lastCheckedAt": state.get("last_checked_at") or "",
+                "needLogin": bool(state.get("need_login")),
+                "loginEmail": state.get("login_email") or "",
+                "currentUrl": state.get("current_url") or "",
+                "pageText": state.get("page_text") or "",
+                "pageButtons": state.get("page_buttons") or [],
+                "lastAction": state.get("last_action") or "",
+                "shared": bool(state.get("shared")),
+                "anchorShopId": state.get("anchor_shop_id") or shop_id,
+                "currentShopId": state.get("active_shop_id") or shop_id,
+                "currentClientId": state.get("active_client_id") or "",
+            }
+
+    def _screenshot_path(self, shop_id: int) -> str:
+        from ...core.config import DATA_DIR
+
+        shot_dir = Path(DATA_DIR) / "identity_shots"
+        shot_dir.mkdir(parents=True, exist_ok=True)
+        return str(shot_dir / f"shop_{shop_id}.png")
+
+    def _queue_identity_command(self, shop_id: int, command: dict[str, Any]) -> dict[str, Any]:
+        with self._identity_lock:
+            state = self._identity_sessions.get(shop_id)
+            if not state or not state.get("running"):
+                raise ValueError("身份浏览器未打开，请先点击「打开固定身份浏览器」")
+            self._identity_commands.setdefault(shop_id, []).append(command)
+        return {"ok": True, **command}
+
+    def open_identity_browser(self, shop_id: int) -> dict[str, Any]:
+        """Open this shop's persistent profile visibly and verify seller API in that context."""
+        with session_scope() as session:
+            row = session.get(OzonSellerShop, shop_id)
+            if row is None:
+                raise ValueError(f"保活店铺不存在: ID {shop_id}")
+            shop = {
+                "id": row.id,
+                "shop_name": row.shop_name,
+                "client_id": row.client_id,
+                "profile_dir": row.profile_dir or get_default_profile_dir(row.client_id),
+                "proxy_url": row.proxy_url,
+                "cookie_header": row.cookie_header or "",
+                "login_email": row.login_email or "",
+            }
+        with self._identity_lock:
+            current = self._identity_sessions.get(shop_id)
+            if current and current.get("running"):
+                return {"ok": True, "alreadyRunning": True, **self.identity_browser_status(shop_id)}
+            self._identity_sessions[shop_id] = {
+                "running": True,
+                "verified": False,
+                "seller_api_status": None,
+                "need_login": False,
+                "login_email": shop.get("login_email") or "",
+                "message": "正在启动店铺专属身份浏览器",
+                "started_at": datetime.now().isoformat(timespec="seconds"),
+            }
+            self._identity_commands.pop(shop_id, None)
+        thread = threading.Thread(
+            target=self._run_identity_browser,
+            args=(shop,),
+            name=f"ozon-identity-{shop_id}",
+            daemon=True,
+        )
+        with self._identity_lock:
+            self._identity_sessions[shop_id]["thread"] = thread
+        thread.start()
+        return {"ok": True, "clientId": shop["client_id"], "profileDir": shop["profile_dir"],
+                "message": "已打开该店固定身份浏览器；直接进商品页，掉线才需登录。"}
+
+    def request_identity_login(self, shop_id: int, email: str = "") -> dict[str, Any]:
+        """点「点击登录」：在已打开的身份浏览器里点击登录入口。
+
+        email 可为空：为空时只点登录入口并读取页面上已记住的邮箱；有邮箱时
+        自动填入并提交（触发发码）。email 由 router 从已解析的店铺行传入，
+        避免 keeper 再开一个独立会话去读库。
+        """
+        value = str(email or "").strip()
+        with self._identity_lock:
+            if shop_id in self._identity_sessions and value:
+                self._identity_sessions[shop_id]["login_email"] = value
+        return self._queue_identity_command(shop_id, {"action": "click_login", "email": value})
+
+    def open_shared_identity_browser(
+        self, anchor_shop_id: int, session: Session | None = None
+    ) -> dict[str, Any]:
+        """Open one persistent browser session shared by an Ozon login account.
+
+        The anchor shop supplies the initial URL and optional saved login state.
+        Subsequent shops are selected through ``switch_shared_identity_shop``;
+        no second browser/profile is created.
+        """
+        with session_scope() if session is None else _NullContext(session) as db:
+            row = db.get(OzonSellerShop, anchor_shop_id)
+            if row is None:
+                raise ValueError(f"保活店铺不存在: ID {anchor_shop_id}")
+            shop = {
+                "id": row.id,
+                "shop_name": row.shop_name,
+                "client_id": row.client_id,
+                "profile_dir": get_shared_profile_dir(row.login_email or ""),
+                "proxy_url": row.proxy_url,
+                "cookie_header": row.cookie_header or "",
+                "login_email": row.login_email or "",
+            }
+        with self._identity_lock:
+            for active_id, active in self._identity_sessions.items():
+                if (
+                    active.get("running")
+                    and active.get("shared")
+                    and active.get("shared_profile_dir") == shop["profile_dir"]
+                ):
+                    return {
+                        "ok": True,
+                        "alreadyRunning": True,
+                        "shared": True,
+                        "anchorShopId": active_id,
+                        "profileDir": shop["profile_dir"],
+                        **self.identity_browser_status(active_id),
+                    }
+            current = self._identity_sessions.get(anchor_shop_id)
+            if current and current.get("running"):
+                return {"ok": True, "alreadyRunning": True, **self.identity_browser_status(anchor_shop_id)}
+            self._identity_sessions[anchor_shop_id] = {
+                "running": True,
+                "verified": False,
+                "seller_api_status": None,
+                "need_login": False,
+                "login_email": shop["login_email"],
+                "message": "正在启动共享账号浏览器",
+                "started_at": datetime.now().isoformat(timespec="seconds"),
+                "shared": True,
+                "anchor_shop_id": anchor_shop_id,
+                "shared_profile_dir": shop["profile_dir"],
+                "active_shop_id": anchor_shop_id,
+                "active_client_id": str(shop["client_id"]),
+            }
+            self._identity_commands.pop(anchor_shop_id, None)
+        thread = threading.Thread(
+            target=self._run_identity_browser,
+            args=(shop,),
+            name=f"ozon-shared-identity-{anchor_shop_id}",
+            daemon=True,
+        )
+        with self._identity_lock:
+            self._identity_sessions[anchor_shop_id]["thread"] = thread
+        thread.start()
+        return {
+            "ok": True,
+            "shared": True,
+            "anchorShopId": anchor_shop_id,
+            "clientId": shop["client_id"],
+            "profileDir": shop["profile_dir"],
+            "message": "已打开共享账号浏览器；登录一次后可逐店切换。",
+        }
+
+    def switch_shared_identity_shop(
+        self,
+        anchor_shop_id: int,
+        target_shop_id: int,
+        session: Session | None = None,
+    ) -> dict[str, Any]:
+        """Queue a company switch in an already-running shared browser."""
+        with session_scope() if session is None else _NullContext(session) as db:
+            anchor = db.get(OzonSellerShop, anchor_shop_id)
+            target = db.get(OzonSellerShop, target_shop_id)
+            if anchor is None or target is None:
+                raise ValueError("共享浏览器的锚定店铺或目标店铺不存在")
+            if not str(target.client_id).strip():
+                raise ValueError("目标店铺缺少 Client ID")
+        session_id = anchor_shop_id
+        with self._identity_lock:
+            current = self._identity_sessions.get(anchor_shop_id)
+            if not (current and current.get("running") and current.get("shared")):
+                account_profile = get_shared_profile_dir(anchor.login_email or "")
+                for active_id, active in self._identity_sessions.items():
+                    if (
+                        active.get("running")
+                        and active.get("shared")
+                        and active.get("shared_profile_dir") == account_profile
+                    ):
+                        session_id = active_id
+                        break
+        return self._queue_identity_command(session_id, {
+            "action": "switch_shop",
+            "targetShopId": int(target_shop_id),
+            "clientId": str(target.client_id),
+            "shopName": target.shop_name,
+            "anchorShopId": session_id,
+        })
+
+    def submit_identity_code(self, shop_id: int, code: str) -> dict[str, Any]:
+        """把验证码填进已打开的身份浏览器登录页。
+
+        提交后进入自动收尾：登录成功 → 刷新会话 → 抓取最新 CK 回传 → 关闭浏览器。
+        """
+        value = str(code or "").strip()
+        if not value:
+            raise ValueError("验证码不能为空")
+        # 注意：这里不能预设 auto_close，否则主循环会在执行 submit_code 之前就关闭浏览器。
+        # 关闭动作由 _finalize_login 在“填码 + 刷新会话 + 抓 CK”全部完成后触发。
+        return self._queue_identity_command(shop_id, {"action": "submit_code", "code": value})
+
+    def screenshot_identity_browser(self, shop_id: int) -> dict[str, Any]:
+        """给当前身份浏览器页面截图（排查登录步骤用）。"""
+        self._queue_identity_command(shop_id, {"action": "screenshot"})
+        # 交由浏览器线程执行；路径可预测，调用方稍后读取
+        return {"ok": True, "path": self._screenshot_path(shop_id)}
+
+    def reopen_products_page(self, shop_id: int, client_id: str) -> dict[str, Any]:
+        """让身份浏览器重新导航到商品页，验证登录后会话是否已生效。"""
+        return self._queue_identity_command(shop_id, {"action": "goto_products", "clientId": client_id})
+
+    # -- 登录页交互（在浏览器线程内执行）--------------------------------
+
+    def _identity_target_url(self, client_id: str) -> str:
+        """直接打开商品页：在会话在线时不触发登录跳转，掉线才会跳 signin。"""
+        return f"https://seller.ozon.ru/app/products?company_id={client_id}"
+
+    def _read_login_email(self, page: Any) -> str:
+        """读取登录页上已记住/预填的邮箱（Ozon 登录页常带上次登录邮箱）。"""
+        selectors = [
+            'input[type="email"]',
+            'input[name="email"]',
+            'input[name="login"]',
+            'input[autocomplete="email"]',
+        ]
+        for selector in selectors:
+            try:
+                locator = page.locator(selector)
+                if locator.count() > 0:
+                    value = locator.first.input_value(timeout=2000)
+                    if value and "@" in value:
+                        return value.strip()
+            except Exception:
+                continue
+        return ""
+
+    def _click_login_entry(self, page: Any) -> str:
+        """点击登录入口；精确匹配，避免把「使用邮箱登录/无法登录」当成「登录」。"""
+        # 精确按钮名；顺序即优先级
+        exact_labels = ["Войти", "登录", "Log in", "Sign in", "Вход", "Continue", "Продолжить"]
+        for label in exact_labels:
+            try:
+                locator = page.get_by_role("button", name=label, exact=True)
+                if locator.count() > 0:
+                    locator.first.click(timeout=4000)
+                    return f"clicked-button-exact:{label}"
+            except Exception:
+                continue
+        for label in exact_labels:
+            try:
+                locator = page.get_by_text(label, exact=True)
+                if locator.count() > 0:
+                    locator.first.click(timeout=4000)
+                    return f"clicked-text-exact:{label}"
+            except Exception:
+                continue
+        return "login-entry-not-found"
+
+    def _click_text_exact(self, page: Any, texts: list[str]) -> str:
+        """在页面里按“精确文本”点击按钮/链接，返回点中的文本或空串。
+
+        用 DOM 精确匹配，避免 `get_by_role(name=..., exact=False)` 把
+        「使用邮箱登录」「无法登录」一并命中「登录」。
+        """
+        try:
+            return page.evaluate(
+                """(wanted) => {
+                  const els = Array.from(document.querySelectorAll(
+                    'button, a, [role=button], [role=link], div[role=button], span[role=button]'
+                  ));
+                  for (const w of wanted) {
+                    const hit = els.find(e => ((e.innerText || e.textContent || '').trim()) === w);
+                    if (hit) { hit.click(); return w; }
+                  }
+                  return '';
+                }""",
+                texts,
+            ) or ""
+        except Exception:
+            return ""
+
+    def _drive_login_to_email(self, page: Any, email: str = "") -> str:
+        """按当前页面状态分步推进登录：进登录 → 切邮箱 → 填邮箱 → 提交（触发发码）。
+
+        用 DOM 级精确点击 + 短轮询，尽量快。
+        """
+        steps: list[str] = []
+        resolved_email = email
+
+        for _ in range(12):
+            try:
+                url = (page.url or "").lower()
+            except Exception:
+                break
+            if url.startswith("about:") or url == "":
+                page.wait_for_timeout(400)
+                continue
+
+            # 已回到后台页 => 登录完成
+            if "seller.ozon.ru" in url and "signin" not in url and "ozonid" not in url and "login" not in url:
+                steps.append("已进入后台")
+                break
+
+            # 邮箱输入框出现 => 填邮箱 + 提交（触发发码）
+            email_input = self._find_email_input(page)
+            if email_input is not None:
+                if not resolved_email:
+                    try:
+                        value = email_input.input_value(timeout=1200)
+                        if value and "@" in value:
+                            resolved_email = value.strip()
+                    except Exception:
+                        pass
+                if not resolved_email:
+                    steps.append("到邮箱步骤但无邮箱")
+                    break
+                try:
+                    email_input.click(timeout=2500)
+                    try:
+                        email_input.fill(resolved_email, timeout=2500)
+                    except Exception:
+                        email_input.type(resolved_email, timeout=2500)
+                    steps.append(f"填邮箱:{resolved_email}")
+                except Exception as exc:
+                    steps.append(f"填邮箱失败:{type(exc).__name__}")
+                    break
+                steps.append("提交:" + self._submit_login_email(page))
+                break
+
+            # 1) 优先点「使用邮箱登录」（OzonID 电话页的中间按钮），DOM 精确点击
+            switched = self._click_text_exact(
+                page, ["使用邮箱登录", "邮箱登录", "使用邮箱", "通过邮箱登录",
+                       "Войти по почте", "Почта", "Log in with email"]
+            )
+            if switched:
+                steps.append(f"点使用邮箱登录:{switched}")
+                page.wait_for_timeout(600)
+                continue
+
+            # 2) 点「登录 / Войти」（seller signin 落地页 / OzonID 电话登录按钮）
+            clicked = self._click_text_exact(page, ["Войти", "登录", "Log in", "Sign in", "Вход"])
+            if clicked:
+                steps.append(f"点登录:{clicked}")
+                page.wait_for_timeout(800)
+                continue
+
+            # 页面可能还在渲染，短等一下重试
+            page.wait_for_timeout(400)
+
+        return " → ".join(steps) if steps else "未能推进登录流程"
+
+    def _has_email_login_link(self, page: Any) -> bool:
+        """页面上是否存在「使用邮箱登录」入口。"""
+        labels = ["使用邮箱登录", "邮箱登录", "使用邮箱", "通过邮箱登录",
+                  "Log in with email", "Sign in with email", "Войти по почте", "Почта"]
+        for label in labels:
+            try:
+                if page.get_by_text(label, exact=False).count() > 0:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _find_email_input(self, page: Any) -> Any:
+        for selector in (
+            'input[type="email"]',
+            'input[name="email"]',
+            'input[name="login"]',
+            'input[autocomplete="email"]',
+        ):
+            try:
+                locator = page.locator(selector)
+                if locator.count() > 0:
+                    return locator.first
+            except Exception:
+                continue
+        return None
+
+    def _has_phone_input(self, page: Any) -> bool:
+        try:
+            return page.locator('input[type="tel"], input[inputmode="tel"]').count() > 0
+        except Exception:
+            return False
+
+    def _switch_to_email_login(self, page: Any) -> str:
+        """在电话登录页点「使用邮箱登录」切换到邮箱方式。"""
+        labels = [
+            "使用邮箱登录", "邮箱登录", "使用邮箱", "通过邮箱登录",
+            "Log in with email", "Login with email", "Sign in with email",
+            "Войти по почте", "Вход по email", "По электронной почте", "Почта",
+        ]
+        for label in labels:
+            try:
+                locator = page.get_by_text(label, exact=False)
+                if locator.count() > 0:
+                    locator.first.click(timeout=4000)
+                    return f"email-login-switched:{label}"
+            except Exception:
+                continue
+        for label in labels:
+            try:
+                locator = page.get_by_role("button", name=label, exact=False)
+                if locator.count() > 0:
+                    locator.first.click(timeout=4000)
+                    return f"email-login-switched:{label}"
+            except Exception:
+                continue
+        return "email-login-link-not-found"
+
+    def _fill_login_email(self, page: Any, email: str) -> str:
+        """用 DOM 直接写值并触发 input 事件，绕过自定义组件 click 卡顿。"""
+        try:
+            filled = page.evaluate(
+                """(email) => {
+                  const sels = ['input[type=email]','input[name=email]','input[name=login]',
+                                'input[autocomplete=email]','input[type=text]'];
+                  for (const s of sels) {
+                    const el = document.querySelector(s);
+                    if (!el) continue;
+                    el.focus();
+                    el.value = email;
+                    el.dispatchEvent(new Event('input', {bubbles:true}));
+                    el.dispatchEvent(new Event('change', {bubbles:true}));
+                    return s;
+                  }
+                  return '';
+                }""",
+                email,
+            )
+            if filled:
+                return f"filled:{filled}"
+        except Exception:
+            pass
+        # 回退 Playwright fill（不先 click）
+        for selector in ('input[type="email"]', 'input[name="email"]', 'input[name="login"]'):
+            try:
+                locator = page.locator(selector)
+                if locator.count() > 0:
+                    locator.first.fill(email, timeout=3000)
+                    return f"filled-pw:{selector}"
+            except Exception:
+                continue
+        return "email-input-not-found"
+
+    def _submit_login_email(self, page: Any) -> str:
+        """提交登录。必须精确匹配，绝不能点到「无法登录 / 返回主页」这类干扰按钮。"""
+        deny = ("无法登录", "返回主页", "取消", "上一步", "Назад", "Отмена")
+        # 1) 优先按 type=submit / 表单主按钮
+        try:
+            submit = page.locator('button[type="submit"], input[type="submit"]')
+            if submit.count() > 0:
+                submit.first.click(timeout=4000)
+                return "submitted:type=submit"
+        except Exception:
+            pass
+        # 2) 精确文本匹配
+        for label in ["Войти", "登录", "Continue", "Продолжить", "Получить код", "Next", "Далее"]:
+            try:
+                locator = page.get_by_text(label, exact=True)
+                for i in range(locator.count()):
+                    node = locator.nth(i)
+                    try:
+                        text = (node.inner_text(timeout=1000) or "").strip()
+                    except Exception:
+                        text = ""
+                    if text in deny:
+                        continue
+                    node.click(timeout=4000)
+                    return f"submitted:{label}"
+            except Exception:
+                continue
+        return "submit-button-not-found"
+
+    def _fill_login_code(self, page: Any, code: str) -> str:
+        """把验证码逐位“键盘输入”到 OTP 框。
+
+        Ozon 的 OTP 组件在输入满位数**会自动提交**，因此不要点任何按钮，
+        只需模拟真实键盘逐位敲入（触发 keydown/input），再等待自动跳转。
+        """
+        selectors = [
+            'input[autocomplete="one-time-code"]',
+            'input[name="code"]',
+            'input[inputmode="numeric"]',
+            'input[type="tel"]',
+            'input[type="text"]',
+        ]
+        digit = str(code or "").strip()
+        for selector in selectors:
+            try:
+                locator = page.locator(selector)
+                count = locator.count()
+                if count == 0:
+                    continue
+                # 多框（每位一个）时逐框输入
+                if count >= len(digit) and count > 1:
+                    for i, ch in enumerate(digit):
+                        try:
+                            locator.nth(i).click(timeout=1500)
+                            page.keyboard.type(ch, delay=80)
+                        except Exception:
+                            continue
+                    return f"code-typed-multi:{count}"
+                # 单框：聚焦后逐位敲入
+                field = locator.first
+                field.click(timeout=2500)
+                for ch in digit:
+                    page.keyboard.type(ch, delay=90)
+                return f"code-typed:{selector}"
+            except Exception:
+                continue
+        return "code-input-not-found"
+
+    def _run_identity_browser(self, shop: dict[str, Any]) -> None:
+        shop_id = int(shop["id"])
+        client_id = str(shop["client_id"])
+        context = None
+        closer = None
+        try:
+            profile = Path(shop["profile_dir"])
+            profile.mkdir(parents=True, exist_ok=True)
+
+            # Prefer the CaMoufox anti-detection kernel; Ozon's `__rr=1` IP/fingerprint
+            # challenge blocks plain Playwright Chromium on seller.ozon.ru.
+            camoufox_kwargs = browser_engine.camoufox_launch_kwargs(
+                headless=False, proxy_url=shop.get("proxy_url")
+            )
+            if camoufox_kwargs:
+                from camoufox.sync_api import Camoufox
+
+                camoufox_kwargs["user_data_dir"] = browser_engine.camoufox_profile_dir(str(profile))
+                camoufox_kwargs["persistent_context"] = True
+                manager = Camoufox(**camoufox_kwargs)
+                context = manager.__enter__()
+                closer = lambda: manager.__exit__(None, None, None)
+            else:
+                from playwright.sync_api import sync_playwright
+
+                pw = sync_playwright().start()
+                kwargs: dict[str, Any] = {
+                    "user_data_dir": str(profile),
+                    "headless": False,
+                    "locale": "zh-CN",
+                    "viewport": {"width": 1365, "height": 900},
+                    "args": [
+                        "--disable-blink-features=AutomationControlled",
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                        "--no-sandbox",
+                        "--disable-gpu",
+                    ],
+                    "ignore_default_args": ["--enable-automation"],
+                    "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+                }
+                if shop.get("proxy_url"):
+                    kwargs["proxy"] = {"server": shop["proxy_url"]}
+                context = pw.chromium.launch_persistent_context(**kwargs)
+                closer = lambda: pw.stop()
+
+            ck = str(shop.get("cookie_header") or "").strip()
+            if ck:
+                with session_scope() as session:
+                    row = session.get(OzonSellerShop, shop_id)
+                    state_json = row.storage_state_json if row else None
+                state = json.loads(state_json) if state_json else {}
+                state_cookies = state.get("cookies", []) if isinstance(state, dict) else []
+                if state_cookies:
+                    try:
+                        context.add_cookies(state_cookies)
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        context.add_cookies(cookie_header_to_playwright_cookies(ck, client_id))
+                    except Exception:
+                        pass
+
+            pages = getattr(context, "pages", None)
+            page = pages[0] if pages else context.new_page()
+            target_url = self._identity_target_url(client_id)
+            try:
+                # 直接进商品页：在线则不跳登录；掉线才会被重定向到 signin
+                page.goto(target_url, wait_until="commit", timeout=45000)
+            except Exception as nav_err:
+                logger.warning("[OzonKeeper] 身份浏览器首跳未完成 (窗口仍保持开启): %s", nav_err)
+
+            with self._identity_lock:
+                if shop_id in self._identity_sessions:
+                    self._identity_sessions[shop_id]["message"] = (
+                        "浏览器已打开并直达商品页；若掉线会自动提示登录。"
+                    )
+
+            # 保持窗口开启，直到用户手动关闭窗口
+            verified = False
+            while True:
+                try:
+                    live_pages = []
+                    for candidate in list(context.pages):
+                        try:
+                            if not candidate.is_closed():
+                                live_pages.append(candidate)
+                        except Exception:
+                            continue
+                    if not live_pages:
+                        # 用户关闭了浏览器窗口
+                        break
+
+                    with self._identity_lock:
+                        auto_close = bool(
+                            self._identity_sessions.get(shop_id, {}).get("auto_close")
+                        )
+                        active_client_id = str(
+                            self._identity_sessions.get(shop_id, {}).get("active_client_id")
+                            or client_id
+                        )
+                        active_shop_id = int(
+                            self._identity_sessions.get(shop_id, {}).get("active_shop_id")
+                            or shop_id
+                        )
+                    if auto_close:
+                        # 登录收尾完成，关闭浏览器（CK 已落库）
+                        break
+
+                    active_page = live_pages[0]
+
+                    # 1. 先执行 API 线程排队的登录命令（点击登录 / 填邮箱 / 填码）
+                    self._process_identity_commands(shop_id, active_page)
+
+                    curr_url = (active_page.url or "").lower()
+                    on_login = "signin" in curr_url or "login" in curr_url or "ozonid" in curr_url
+
+                    with self._identity_lock:
+                        state = self._identity_sessions.get(shop_id)
+                        if state is not None:
+                            state["current_url"] = curr_url
+                            state["need_login"] = bool(on_login)
+                    # 登录页才抓页面文本/按钮，避免每轮都读 DOM 拖慢
+                    if on_login:
+                        try:
+                            page_text = active_page.inner_text("body", timeout=2000)
+                        except Exception:
+                            page_text = ""
+                        try:
+                            buttons = active_page.eval_on_selector_all(
+                                "button, a[role=button], [role=button], input[type=submit]",
+                                "els => els.map(e => (e.innerText || e.value || '').trim()).filter(Boolean).slice(0, 20)",
+                            )
+                        except Exception:
+                            buttons = []
+                        with self._identity_lock:
+                            state = self._identity_sessions.get(shop_id)
+                            if state is not None:
+                                state["page_text"] = (page_text or "")[:800]
+                                state["page_buttons"] = buttons
+
+                    if "seller.ozon.ru" in curr_url and not on_login:
+                        probe = active_page.evaluate("""async (cid) => {
+                          try {
+                            const r = await fetch('/api/v1/search', {
+                              method:'POST', credentials:'include',
+                              headers:{'Content-Type':'application/json',
+                                       'x-o3-language':'zh-Hans',
+                                       'x-o3-company-id':cid},
+                              body:JSON.stringify({company_id:cid,need_total:true,
+                                filter:{children_nodes:{children_nodes:[
+                                  {input_leaf:{sku:{values:['161330324']}}}]}},
+                                pagination:{limit:'1'},is_copy_allowed:false})
+                            });
+                            let payload = null;
+                            try { payload = await r.clone().json(); } catch(e) {}
+                            return {status:r.status,
+                                    variants:Array.isArray(payload?.variants) ? payload.variants.length : 0,
+                                    total:payload?.total ?? payload?.total_count ?? null};
+                          } catch(e) { return {status:0,error:String(e)}; }
+                        }""", active_client_id)
+                        status = int((probe or {}).get("status") or 0)
+                        checked_at = datetime.now().isoformat(timespec="seconds")
+                        with self._identity_lock:
+                            state = self._identity_sessions.get(shop_id)
+                            if state:
+                                state["seller_api_status"] = status
+                                state["seller_variants"] = int((probe or {}).get("variants") or 0)
+                                state["seller_total"] = (probe or {}).get("total")
+                                state["last_checked_at"] = checked_at
+                                state["message"] = (
+                                    "会话在线，已实时同步健康登录态。" if status == 200 else
+                                    f"卖家接口响应 HTTP {status}；保持窗口等待就绪。"
+                                )
+                        if status == 200:
+                            # 在线：实时抓取并写回 CK（不必等 75 分钟保活）
+                            self._sync_identity_cookies(active_shop_id, context)
+                            with self._identity_lock:
+                                if shop_id in self._identity_sessions:
+                                    self._identity_sessions[shop_id]["verified"] = True
+                            verified = True
+                        elif status in (401, 403) and not on_login:
+                            # 暴露的接口判定掉线，提示走登录
+                            with self._identity_lock:
+                                state = self._identity_sessions.get(shop_id)
+                                if state:
+                                    state["need_login"] = True
+                                    state["message"] = f"检测到会话失效 (HTTP {status})，请点击「点击登录」重新登录。"
+                    elif on_login:
+                        with self._identity_lock:
+                            state = self._identity_sessions.get(shop_id)
+                            if state and not state.get("need_login"):
+                                state["need_login"] = True
+                            if state and not state.get("message"):
+                                state["message"] = "当前处于登录页，请点击「点击登录」自动填入邮箱并接码。"
+                    elif "__rr=" in curr_url or "challenge" in curr_url:
+                        with self._identity_lock:
+                            state = self._identity_sessions.get(shop_id)
+                            if state:
+                                state["message"] = "当前处于安全验证/挑战页面，请在窗口中完成滑块验证。"
+
+                    active_page.wait_for_timeout(1500)
+                except Exception as exc:
+                    if "target closed" in str(exc).lower() or "context closed" in str(exc).lower():
+                        break
+                    time.sleep(1)
+        except Exception as exc:
+            with self._identity_lock:
+                state = self._identity_sessions.get(shop_id)
+                if state:
+                    state["message"] = f"身份浏览器异常：{type(exc).__name__}: {str(exc)[:200]}"
+        finally:
+            if closer:
+                try:
+                    closer()
+                except Exception:
+                    pass
+            elif context:
+                try:
+                    context.close()
+                except Exception:
+                    pass
+            with self._identity_lock:
+                state = self._identity_sessions.get(shop_id)
+                if state:
+                    state["running"] = False
+            with self._identity_lock:
+                self._identity_commands.pop(shop_id, None)
+
+    def _process_identity_commands(self, shop_id: int, page: Any) -> None:
+        """执行 API 线程排队的登录命令（点击登录 / 填邮箱 / 填码）。"""
+        with self._identity_lock:
+            pending = self._identity_commands.get(shop_id)
+            if pending:
+                self._identity_commands[shop_id] = []
+        for command in pending or []:
+            action = command.get("action")
+            try:
+                if action == "click_login":
+                    email = str(command.get("email") or "").strip()
+                    note = self._drive_login_to_email(page, email)
+                    with self._identity_lock:
+                        state = self._identity_sessions.get(shop_id)
+                        if state:
+                            state["last_action"] = note
+                            if email:
+                                state["login_email"] = email
+                elif action == "submit_code":
+                    filled = self._fill_login_code(page, str(command.get("code") or ""))
+                    if filled.startswith("code-typed"):
+                        # OTP 组件满位自动提交，不做任何点击，直接进入收尾
+                        note = f"已逐位输入验证码（自动提交）：{filled}。"
+                        self._finalize_login(shop_id, page)
+                        note += " 已刷新会话并回传最新 CK。" if self._last_finalize_ok else " 登录收尾未确认。"
+                    else:
+                        note = f"填入验证码失败：{filled}。"
+                elif action == "switch_shop":
+                    target_client_id = str(command.get("clientId") or "").strip()
+                    target_shop_id = int(command.get("targetShopId") or 0)
+                    if not target_client_id or not target_shop_id:
+                        note = "切店参数不完整"
+                    else:
+                        page.goto(
+                            self._identity_target_url(target_client_id),
+                            wait_until="commit", timeout=45000,
+                        )
+                        with self._identity_lock:
+                            state = self._identity_sessions.get(shop_id)
+                            if state:
+                                state["active_shop_id"] = target_shop_id
+                                state["active_client_id"] = target_client_id
+                                state["verified"] = False
+                                state["need_login"] = False
+                        note = f"已切换店铺：{command.get('shopName') or target_client_id}"
+                elif action == "screenshot":
+                    shot = self._screenshot_path(shop_id)
+                    page.screenshot(path=shot, full_page=False)
+                    note = f"已截图：{shot}"
+                elif action == "dump_dom":
+                    try:
+                        html = page.evaluate("""() => {
+                          const inputs = Array.from(document.querySelectorAll('input')).map(e =>
+                            ({tag:'input', type:e.type, name:e.name, ac:e.autocomplete,
+                              ph:e.placeholder, maxlength:e.maxLength}));
+                          const btns = Array.from(document.querySelectorAll('button')).map(e =>
+                            ({t:(e.innerText||'').trim(), type:e.type}));
+                          return JSON.stringify({inputs, btns, title:document.title});
+                        }""")
+                    except Exception as exc:  # noqa: BLE001
+                        html = f"dump-error:{exc}"
+                    with self._identity_lock:
+                        state = self._identity_sessions.get(shop_id)
+                        if state:
+                            state["dom_dump"] = html
+                    note = "已导出 DOM 结构"
+                elif action == "goto_products":
+                    client_id = str(command.get("clientId") or "")
+                    try:
+                        page.goto(
+                            f"https://seller.ozon.ru/app/products?company_id={client_id}",
+                            wait_until="commit", timeout=45000,
+                        )
+                        note = "已重新导航到商品页验证会话"
+                    except Exception as exc:  # noqa: BLE001
+                        note = f"导航商品页异常：{type(exc).__name__}: {str(exc)[:120]}"
+                else:
+                    note = f"未知命令：{action}"
+            except Exception as exc:  # noqa: BLE001
+                note = f"登录命令执行失败：{type(exc).__name__}: {str(exc)[:160]}"
+            with self._identity_lock:
+                state = self._identity_sessions.get(shop_id)
+                if state:
+                    state["message"] = note
+
+    def _finalize_login(self, shop_id: int, page: Any) -> None:
+        """登录成功后收尾：等待登录跳转完成 → 刷新会话 → 抓最新 CK 回传 → 关闭浏览器。"""
+        self._last_finalize_ok = False
+        client_id = ""
+        try:
+            with session_scope() as session:
+                row = session.get(OzonSellerShop, shop_id)
+                client_id = str(row.client_id) if row else ""
+        except Exception:
+            pass
+
+        # 0) 等登录跳转完成：提交验证码后 Ozon 会异步跳转，期间不能打断。
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            try:
+                url = (page.url or "").lower()
+            except Exception:
+                break
+            if ("seller.ozon.ru" in url and "signin" not in url
+                    and "otp" not in url and "2fa" not in url and "ozonid" not in url):
+                break
+            page.wait_for_timeout(1200)
+
+        # 1) 刷新会话：直接导航商品页，触发服务端下发最新令牌
+        try:
+            page.goto(
+                f"https://seller.ozon.ru/app/products?company_id={client_id}",
+                wait_until="commit", timeout=45000,
+            )
+            page.wait_for_timeout(6000)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[OzonKeeper] 登录收尾刷新会话异常: %s", exc)
+
+        # 2) 校验并抓取最新 CK 回传
+        try:
+            probe = page.evaluate("""async (cid) => {
+              try {
+                const r = await fetch('/api/v1/search', {
+                  method:'POST', credentials:'include',
+                  headers:{'Content-Type':'application/json','x-o3-language':'zh-Hans','x-o3-company-id':cid},
+                  body:JSON.stringify({company_id:cid,need_total:true,
+                    filter:{children_nodes:{children_nodes:[{input_leaf:{sku:{values:['161330324']}}}]}},
+                    pagination:{limit:'1'},is_copy_allowed:false})
+                });
+                return {status:r.status};
+              } catch(e) { return {status:0,error:String(e)}; }
+            }""", client_id)
+            status = int((probe or {}).get("status") or 0)
+            with self._identity_lock:
+                state = self._identity_sessions.get(shop_id)
+                if state:
+                    state["seller_api_status"] = status
+                    state["last_checked_at"] = datetime.now().isoformat(timespec="seconds")
+            if status == 200:
+                self._sync_identity_cookies(shop_id, page.context)
+                with self._identity_lock:
+                    state = self._identity_sessions.get(shop_id)
+                    if state:
+                        state["verified"] = True
+                        state["need_login"] = False
+                        state["message"] = "登录成功：已刷新会话并把最新 CK 回传数据库。"
+                self._last_finalize_ok = True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[OzonKeeper] 登录收尾抓取 CK 异常: %s", exc)
+
+        # 3) 单店登录完成后关闭浏览器；共享账号会话继续保持，供后续切店。
+        with self._identity_lock:
+            state = self._identity_sessions.get(shop_id)
+            if state is not None:
+                if state.get("shared"):
+                    state["auto_close"] = False
+                    state["message"] = "共享账号登录成功：浏览器保持开启，可继续切换店铺。"
+                else:
+                    state["auto_close"] = True
+        if not state or not state.get("shared"):
+            try:
+                page.context.close()
+            except Exception:
+                pass
+
+    def _sync_identity_cookies(self, shop_id: int, context: Any) -> None:
+        """在线时实时抓取 5 域全量 Cookie 并写回数据库。"""
+        try:
+            cookies = context.cookies([
+                "https://ozon.ru/", "https://ozone.ru/",
+                "https://seller.ozon.ru/", "https://sso.ozon.ru/",
+            ])
+        except Exception:
+            return
+        cookie_header = "; ".join(
+            f"{item['name']}={item['value']}" for item in cookies
+            if item.get("name") and "ozon" in str(item.get("domain") or "").lower()
+        )
+        if "__Secure-access-token" not in cookie_header:
+            return
+        now = datetime.now()
+        try:
+            storage_state = json.dumps(context.storage_state(), ensure_ascii=False)
+        except Exception:
+            storage_state = None
+        with session_scope() as session:
+            row = session.get(OzonSellerShop, shop_id)
+            if row:
+                row.cookie_header = cookie_header
+                if storage_state:
+                    row.storage_state_json = storage_state
+                row.ck_status = "active"
+                row.consecutive_fails = 0
+                row.last_keepalive_at = now
+                row.next_renew_at = now + timedelta(minutes=75)
+                row.last_error_msg = None
+
+    async def keepalive_shop_async(
+        self,
+        shop_id_or_instance: int | OzonSellerShop | dict[str, Any],
+        session: Session | None = None,
+        headless: bool = True,
+        timeout_sec: int = 35,
+    ) -> dict[str, Any]:
+        """单店铺静默保活：在独立持久化沙箱内刷新 Ozon 卖家会话 (耗时约 8 秒)。"""
+        from playwright.async_api import async_playwright
+
+        shop_data: dict[str, Any] = {}
+        shop_db_id: int | None = None
+
+        if isinstance(shop_id_or_instance, int):
+            shop_db_id = shop_id_or_instance
+            with session_scope() if session is None else _NullContext(session) as s:
+                row = s.get(OzonSellerShop, shop_db_id)
+                if not row:
+                    raise ValueError(f"保活店铺不存在: ID {shop_db_id}")
+                shop_data = {
+                    "id": row.id,
+                    "shop_name": row.shop_name,
+                    "client_id": row.client_id,
+                    "profile_dir": row.profile_dir or get_default_profile_dir(row.client_id),
+                    "proxy_url": row.proxy_url,
+                    "consecutive_fails": row.consecutive_fails,
+                    "cookie_header": row.cookie_header or "",
+                    "storage_state_json": row.storage_state_json,
+                }
+        elif isinstance(shop_id_or_instance, OzonSellerShop):
+            shop_db_id = shop_id_or_instance.id
+            shop_data = {
+                "id": shop_id_or_instance.id,
+                "shop_name": shop_id_or_instance.shop_name,
+                "client_id": shop_id_or_instance.client_id,
+                "profile_dir": shop_id_or_instance.profile_dir or get_default_profile_dir(shop_id_or_instance.client_id),
+                "proxy_url": shop_id_or_instance.proxy_url,
+                "consecutive_fails": shop_id_or_instance.consecutive_fails,
+                "cookie_header": shop_id_or_instance.cookie_header or "",
+                "storage_state_json": shop_id_or_instance.storage_state_json,
+            }
+        elif isinstance(shop_id_or_instance, dict):
+            shop_db_id = shop_id_or_instance.get("id")
+            cid = str(shop_id_or_instance.get("client_id") or shop_id_or_instance.get("clientId") or "")
+            shop_data = {
+                "id": shop_db_id,
+                "shop_name": shop_id_or_instance.get("shop_name") or shop_id_or_instance.get("shopName") or f"Shop-{cid}",
+                "client_id": cid,
+                "profile_dir": shop_id_or_instance.get("profile_dir") or get_default_profile_dir(cid),
+                "proxy_url": shop_id_or_instance.get("proxy_url") or shop_id_or_instance.get("proxyUrl"),
+                "consecutive_fails": shop_id_or_instance.get("consecutive_fails") or 0,
+                "cookie_header": shop_id_or_instance.get("cookie_header") or shop_id_or_instance.get("cookieHeader") or "",
+                "storage_state_json": shop_id_or_instance.get("storage_state_json") or shop_id_or_instance.get("storageStateJson"),
+            }
+
+        client_id = str(shop_data.get("client_id", "")).strip()
+        if not client_id:
+            raise ValueError("店铺缺少有效的 client_id (Company ID)")
+
+        profile_path = Path(shop_data["profile_dir"])
+        profile_path.mkdir(parents=True, exist_ok=True)
+        proxy_url = shop_data.get("proxy_url")
+
+        logger.info(
+            "[OzonKeeper] 启动店铺 [%s] (%s) 静默保活 (profile=%s)...",
+            shop_data["shop_name"], client_id, profile_path
+        )
+
+        context = None
+        engine = "chromium"
+        teardown = None
+
+        camoufox_kwargs = browser_engine.camoufox_launch_kwargs(
+            headless=headless, proxy_url=proxy_url
+        )
+        if camoufox_kwargs:
+            # Prefer the CaMoufox anti-detection kernel: plain Chromium hits Ozon's
+            # `__rr=1` IP/fingerprint challenge on seller.ozon.ru even with valid CK.
+            from camoufox.async_api import AsyncCamoufox
+
+            camoufox_kwargs["user_data_dir"] = browser_engine.camoufox_profile_dir(str(profile_path))
+            camoufox_kwargs["persistent_context"] = True
+            manager = AsyncCamoufox(**camoufox_kwargs)
+            context = await manager.__aenter__()
+            teardown = manager.__aexit__
+            engine = "camoufox"
+        else:
+            p = await async_playwright().start()
+            launch_kwargs: dict[str, Any] = {
+                "user_data_dir": str(profile_path),
+                "headless": headless,
+                "args": [
+                    "--disable-blink-features=AutomationControlled",
+                    "--no-sandbox",
+                    "--disable-gpu",
+                ],
+                "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+                "locale": "ru-RU",
+                "timezone_id": "Europe/Moscow",
+            }
+            if proxy_url:
+                launch_kwargs["proxy"] = {"server": proxy_url}
+            context = await p.chromium.launch_persistent_context(**launch_kwargs)
+            teardown = p.stop
+
+        try:
+            # The profile may be brand new when a Cookie was pasted through the ERP UI.
+            # Seed that exact shop identity before visiting seller.ozon.ru.
+            cookie_header = str(shop_data.get("cookie_header") or "").strip()
+            if cookie_header:
+                db_cookies = cookie_header_to_playwright_cookies(cookie_header, client_id)
+                # Always apply the DB's latest full CK so updates made in the ERP
+                # are reflected even when the persistent profile has older tokens.
+                await context.add_cookies(db_cookies)
+            elif shop_data.get("storage_state_json"):
+                try:
+                    stored_state = json.loads(shop_data["storage_state_json"])
+                    stored_cookies = stored_state.get("cookies", []) if isinstance(stored_state, dict) else []
+                    if stored_cookies:
+                        await context.add_cookies(stored_cookies)
+                except (TypeError, json.JSONDecodeError) as exc:
+                    logger.warning("[OzonKeeper] 店铺 [%s] storage_state 无法解析: %s", client_id, exc)
+
+            pages = getattr(context, "pages", None)
+            page = pages[0] if pages else await context.new_page()
+
+            # 1. 访问卖家管理中心，触发 Ozon 前台向 sso.ozon.ru 置换新 Token
+            target_url = f"https://seller.ozon.ru/app/dashboard/main?company_id={client_id}"
+            await page.goto(target_url, wait_until="commit", timeout=timeout_sec * 1000)
+
+            # 2. 等待页面前台执行完鉴权流程
+            await page.wait_for_timeout(5000)
+
+            final_url = page.url
+            # 若被强制踢到登录页，说明该会话已被服务端注销
+            if "signin" in final_url or "login" in final_url:
+                raise RuntimeError("会话已失效，页面被重定向至登录页 (signin/login)")
+
+            # A token present in the browser is not proof that the seller
+            # session is accepted. Verify using the same authenticated
+            # seller search endpoint used by the console before reporting
+            # keepalive success or refreshing the stored state.
+            seller_probe = await page.evaluate("""async (cid) => {
+              try {
+                const response = await fetch('/api/v1/search', {
+                  method: 'POST', credentials: 'include',
+                  headers: {'Content-Type':'application/json',
+                            'x-o3-language':'zh-Hans',
+                            'x-o3-company-id':cid},
+                  body: JSON.stringify({company_id:cid,need_total:true,
+                    filter:{children_nodes:{children_nodes:[
+                      {input_leaf:{sku:{values:['161330324']}}}]}},
+                    pagination:{limit:'1'},is_copy_allowed:false})
+                });
+                return {status:response.status};
+              } catch (error) {
+                return {status:0,error:String(error)};
+              }
+            }""", client_id)
+            seller_status = int((seller_probe or {}).get("status") or 0)
+            if seller_status != 200:
+                if seller_status in (401, 403, 429):
+                    detail = "（可能是会话/店铺身份不匹配或出口 IP 挑战）" if seller_status != 403 else "（可能是 Ozon 出口 IP 挑战）"
+                    raise RuntimeError(f"卖家 search 接口验证失败，HTTP {seller_status}{detail}")
+                raise RuntimeError(
+                    f"卖家 search 接口未验证成功，HTTP {seller_status}: "
+                    f"{str((seller_probe or {}).get('error') or '')[:160]}"
+                )
+
+            # 3. 提取最新的 5 域全量 Cookie
+            cookies = await context.cookies([
+                "https://ozon.ru/",
+                "https://seller.ozon.ru/",
+                "https://sso.ozon.ru/",
+            ])
+
+            # 校验核心令牌是否存在
+            cookie_map = {c["name"]: c["value"] for c in cookies}
+            if "__Secure-access-token" not in cookie_map:
+                raise RuntimeError("刷新后未能获取到 __Secure-access-token 核心身份凭证")
+
+            cookie_header = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
+            storage_state = await context.storage_state()
+
+            # 4. 成功更新回 ERP 数据库
+            now = datetime.now()
+            # 设定在 75 分钟后再次续期 (在 120 分钟硬过期前提前置换)
+            next_renew = now + timedelta(minutes=75)
+
+            if shop_db_id:
+                with session_scope() if session is None else _NullContext(session) as s:
+                    row = s.get(OzonSellerShop, shop_db_id)
+                    if row:
+                        row.cookie_header = cookie_header
+                        row.storage_state_json = json.dumps(storage_state)
+                        row.ck_status = "active"
+                        row.consecutive_fails = 0
+                        row.last_keepalive_at = now
+                        row.next_renew_at = next_renew
+                        row.last_error_msg = None
+                        s.flush()
+
+            logger.info(
+                "[OzonKeeper] 店铺 [%s] (%s) 保活成功 (engine=%s)！获取 %d 条 Cookie，下次续约时间: %s",
+                shop_data["shop_name"], client_id, engine, len(cookies), next_renew
+            )
+            return {
+                "success": True,
+                "shopName": shop_data["shop_name"],
+                "clientId": client_id,
+                "cookiesCount": len(cookies),
+                "sellerApiStatus": seller_status,
+                "browserEngine": engine,
+                "lastKeepaliveAt": now.isoformat(),
+                "nextRenewAt": next_renew.isoformat(),
+                "ckStatus": "active",
+            }
+
+        except Exception as e:
+            err_msg = str(e)
+            logger.warning(
+                "[OzonKeeper] 店铺 [%s] (%s) 保活失败 (engine=%s): %s",
+                shop_data["shop_name"], client_id, engine, err_msg
+            )
+            if shop_db_id:
+                with session_scope() if session is None else _NullContext(session) as s:
+                    row = s.get(OzonSellerShop, shop_db_id)
+                    if row:
+                        row.consecutive_fails = (row.consecutive_fails or 0) + 1
+                        row.ck_status = "expired" if row.consecutive_fails >= 2 else "renewing"
+                        row.last_error_msg = err_msg[:500]
+                        s.flush()
+            return {
+                "success": False,
+                "shopName": shop_data["shop_name"],
+                "clientId": client_id,
+                "error": err_msg,
+                "browserEngine": engine,
+                "ckStatus": "expired" if (shop_data.get("consecutive_fails", 0) + 1) >= 2 else "renewing",
+            }
+
+        finally:
+            # 5. 立即关闭浏览器释放服务器全部内存
+            if engine == "chromium" and context is not None:
+                try:
+                    await context.close()
+                except Exception:
+                    pass
+            if teardown is not None:
+                try:
+                    result = teardown(None, None, None)
+                    if hasattr(result, "__await__"):
+                        await result
+                except Exception:
+                    pass
+
+    def keepalive_shop_sync(
+        self,
+        shop_id_or_instance: int | OzonSellerShop | dict[str, Any],
+        session: Session | None = None,
+        headless: bool = True,
+        timeout_sec: int = 35,
+    ) -> dict[str, Any]:
+        """同步包装：支持在同步工作线程中调用异步保活。"""
+        with self._sync_lock:
+            try:
+                loop = asyncio.get_event_loop()
+                if loop.is_running():
+                    # 在已有运行 loop 的线程中创建独立线程运行
+                    import concurrent.futures
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                        future = executor.submit(
+                            asyncio.run,
+                            self.keepalive_shop_async(
+                                shop_id_or_instance, session=None, headless=headless, timeout_sec=timeout_sec
+                            )
+                        )
+                        return future.result()
+                else:
+                    return loop.run_until_complete(
+                        self.keepalive_shop_async(
+                            shop_id_or_instance, session=session, headless=headless, timeout_sec=timeout_sec
+                        )
+                    )
+            except RuntimeError:
+                return asyncio.run(
+                    self.keepalive_shop_async(
+                        shop_id_or_instance, session=session, headless=headless, timeout_sec=timeout_sec
+                    )
+                )
+
+    def lease_token(self, session: Session, mode: str = "rotate") -> dict[str, Any]:
+        """从健康店铺池中租借可用 Cookie Token（供选品阶段二/爬虫秒级调用）。"""
+        global _LAST_LEASE_INDEX
+
+        stmt = select(OzonSellerShop).where(
+            OzonSellerShop.ck_status == "active",
+            OzonSellerShop.cookie_header.is_not(None),
+        ).order_by(OzonSellerShop.id.asc())
+        shops = session.scalars(stmt).all()
+
+        # 过滤出实质包含有效 access token 的记录
+        healthy = [s for s in shops if s.cookie_header and "__Secure-access-token=" in s.cookie_header]
+        if not healthy:
+            # 检查是否有正在续约中的店铺
+            renewing = session.scalars(
+                select(OzonSellerShop).where(OzonSellerShop.ck_status == "renewing")
+            ).all()
+            if renewing:
+                raise ValueError("无可用的健康店铺 Cookie（店铺保活续约中，请稍候 10 秒重试）")
+            raise ValueError("无可用的健康店铺 Cookie，请在「店铺管理 -> 卖家CK保活池」录入或唤醒登录")
+
+        selected_shop: OzonSellerShop
+        with _LEASE_LOCK:
+            if mode == "random":
+                selected_shop = random.choice(healthy)
+            elif mode == "first":
+                selected_shop = healthy[0]
+            else:  # rotate (轮询调度)
+                _LAST_LEASE_INDEX = (_LAST_LEASE_INDEX + 1) % len(healthy)
+                selected_shop = healthy[_LAST_LEASE_INDEX]
+
+        now = datetime.now()
+        # 预估剩余可用时间（120分钟硬过期 - 距上次保活时间）
+        if selected_shop.last_keepalive_at:
+            elapsed = (now - selected_shop.last_keepalive_at).total_seconds()
+            expires_in_sec = max(60, min(7200, int(7200 - elapsed)))
+        else:
+            expires_in_sec = 4500
+
+        return {
+            "shopName": selected_shop.shop_name,
+            "clientId": str(selected_shop.client_id),
+            "cookie": selected_shop.cookie_header,
+            "proxy": selected_shop.proxy_url or "",
+            "expiresInSec": expires_in_sec,
+            "warehouseId": selected_shop.warehouse_id or "",
+        }
+
+    def report_fail(self, session: Session, client_id: str, reason: str = "") -> dict[str, Any]:
+        """客户端/采集器上报取数 401 失败，立即触发状态流转与熔断。"""
+        clean_id = str(client_id).strip()
+        shop = session.scalar(select(OzonSellerShop).where(OzonSellerShop.client_id == clean_id))
+        if not shop:
+            raise ValueError(f"未找到 client_id 为 {clean_id} 的店铺")
+
+        shop.consecutive_fails = (shop.consecutive_fails or 0) + 1
+        shop.ck_status = "expired" if shop.consecutive_fails >= 2 else "renewing"
+        shop.last_error_msg = reason or "客户端上报取数 401 会话失效"
+        session.flush()
+
+        logger.warning(
+            "[OzonKeeper] 收到客户端失败上报，店铺 %s (%s) 状态置为 %s (连续失败: %d)",
+            shop.shop_name, clean_id, shop.ck_status, shop.consecutive_fails
+        )
+        return {
+            "shopName": shop.shop_name,
+            "clientId": clean_id,
+            "ckStatus": shop.ck_status,
+            "consecutiveFails": shop.consecutive_fails,
+        }
+
+    def check_due_shops_sync(self, limit: int = 5, session: Session | None = None) -> list[dict[str, Any]]:
+        """检查并执行到达续约周期的店铺（供后台周期定时调度）。"""
+        now = datetime.now()
+        due_shops = []
+        with session_scope() if session is None else _NullContext(session) as db:
+            # Expired sessions must be retried as well.  Keeping them out of the
+            # due query made a transient Ozon logout permanent until a manual CK
+            # paste or a direct keepalive call.
+            stmt = select(OzonSellerShop).where(
+                (OzonSellerShop.next_renew_at.is_(None)) | (OzonSellerShop.next_renew_at <= now),
+            ).order_by(OzonSellerShop.next_renew_at.asc().nullsfirst()).limit(limit)
+            rows = db.scalars(stmt).all()
+            for r in rows:
+                due_shops.append({
+                    "id": r.id,
+                    "shop_name": r.shop_name,
+                    "client_id": r.client_id,
+                    "profile_dir": r.profile_dir,
+                    "proxy_url": r.proxy_url,
+                    "consecutive_fails": r.consecutive_fails,
+                    # Pass the latest DB cookie/state into the worker.  Without
+                    # these fields an expired row opened a brand-new profile and
+                    # could never recover until a manual browser login.
+                    "cookie_header": r.cookie_header or "",
+                    "storage_state_json": r.storage_state_json,
+                })
+
+        results = []
+        for shop_dict in due_shops:
+            res = self.keepalive_shop_sync(shop_dict, headless=True)
+            results.append(res)
+        return results
+
+    def sync_from_stores(self, session: Session) -> dict[str, Any]:
+        """一键从 stores 表中同步有 client_id 的店铺到 ozon_seller_shops 保活池。"""
+        existing_shops = {s.client_id: s for s in session.scalars(select(OzonSellerShop)).all()}
+        all_stores = session.scalars(select(Store).where(Store.client_id.is_not(None))).all()
+
+        added_count = 0
+        updated_count = 0
+        for st in all_stores:
+            cid = str(st.client_id or "").strip()
+            if not cid:
+                continue
+            name = st.alias or f"Shop-{cid}"
+            profile_dir = get_default_profile_dir(cid)
+
+            if cid not in existing_shops:
+                new_shop = OzonSellerShop(
+                    shop_name=name,
+                    client_id=cid,
+                    api_key=st.api_key or "",
+                    profile_dir=profile_dir,
+                    ck_status="active" if st.seller_cookies and "__Secure-access-token" in st.seller_cookies else "renewing",
+                    cookie_header=st.seller_cookies or "",
+                )
+                session.add(new_shop)
+                existing_shops[cid] = new_shop
+                added_count += 1
+            else:
+                s = existing_shops[cid]
+                if not s.cookie_header and st.seller_cookies:
+                    s.cookie_header = st.seller_cookies
+                    updated_count += 1
+                if not s.profile_dir:
+                    s.profile_dir = profile_dir
+                    updated_count += 1
+
+        session.flush()
+        return {
+            "totalInPool": len(existing_shops),
+            "added": added_count,
+            "updated": updated_count,
+        }
+
+
+class _NullContext:
+    def __init__(self, resource: Any) -> None:
+        self.resource = resource
+
+    def __enter__(self) -> Any:
+        return self.resource
+
+    def __exit__(self, *args: Any) -> None:
+        pass
+
+
+keeper = OzonShopSessionKeeper()

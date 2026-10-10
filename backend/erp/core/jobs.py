@@ -60,8 +60,9 @@ class JobStore:
         temporary.replace(self.path)
 
     def submit(self, module: str, title: str, worker: Callable[..., Any]) -> dict[str, Any]:
-        if module not in self.executors:
-            raise ValueError(f"未知任务模块: {module}")
+        with self.lock:
+            if module not in self.executors:
+                self.register_executor(module, max_workers=2)
         job_id = uuid.uuid4().hex
         job = {
             "id": job_id,

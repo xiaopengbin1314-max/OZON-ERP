@@ -682,12 +682,19 @@ def _asset_to_catalog_payload(session, asset, source=None, enriched=None, all_so
         if title_k and val_v:
             product_attrs.append({"id": None, "name": title_k, "value": val_v, "values": [{"value": val_v}]})
 
+    # 5. 合并编号（型号名称 / Название модели，用于Ozon同一商品卡多变体合并，格式：AI-{competitor_sku}）
+    sku_val = str(asset.competitor_sku or offer_id or 'item').strip()
+    merge_code = f"AI-{sku_val}"
+    product_attrs.append({"id": 9048, "name": "型号名称", "value": merge_code, "values": [{"value": merge_code}]})
+
     return {
         "platform": "ozon",
         "title": title,
         "originalUrl": str(asset.product_url or ""),
         "sku": str(asset.competitor_sku or ""),
         "offerId": str(offer_id or asset.competitor_sku or ""),
+        "mergeCode": merge_code,
+        "modelId": merge_code,
         "images": images,
         "detailImages": images[1:] if len(images) > 1 else [],
         "description": description,
@@ -765,11 +772,17 @@ def assets_to_catalog(session, ids, *, enrich: bool = True, platform: str = "ozo
         # 不盲目生成残缺草稿进采集箱，留在智选资产库供卖家重试或查看原因。
         if enrich:
             enr_status = (enr and enr.get("status")) or "empty"
-            has_media = bool(enr and (enr.get("images") or enr.get("videos") or enr.get("description")))
-            if not has_media or enr_status in ("failed", "error"):
+            has_images = bool(enr and enr.get("images"))
+            has_detail = bool(enr and (
+                enr.get("description")
+                or enr.get("richContent")
+                or enr.get("tags")
+                or enr.get("characteristics")
+            ))
+            if not (has_images and has_detail) or enr_status in ("failed", "error", "partial", "no_browser", "empty"):
                 skipped += 1
                 asset.catalog_status = "failed"
-                asset.listing_fail_reason = (enr and enr.get("error")) or "买家详情补全未就绪(缺少多媒体/描述)，留在资产库待重试"
+                asset.listing_fail_reason = (enr and enr.get("error")) or "买家详情补全未就绪(缺少图片或描述/标签/属性)，留在资产库待重试"
                 continue
 
         payload = _asset_to_catalog_payload(session, asset, source, enriched=enr, all_sources=all_sources)
@@ -841,7 +854,7 @@ def submit_assets_to_catalog(ids, *, enrich: bool = True, platform: str = "ozon"
 
 
 def assets_publish(session, ids, *, store_id=None, warehouse_id=None, stock=None, publisher="",
-                   mode="single", targets=None):
+                   mode="single", targets=None, enrich: bool = False):
     """资产 → 采集箱 → 建发布任务（支持单店模式与多店铺智能分配：配额上满/平均分配/全量铺货/手动微调）。"""
     from ..publish import service as publish_service
 
@@ -907,7 +920,7 @@ def assets_publish(session, ids, *, store_id=None, warehouse_id=None, stock=None
             })
             continue
 
-        converted = assets_to_catalog(session, t_asset_ids)
+        converted = assets_to_catalog(session, t_asset_ids, enrich=enrich)
         total_converted += converted.get("converted", 0)
         total_skipped += len(converted.get("skipped") or []) if isinstance(converted.get("skipped"), list) else int(converted.get("skipped") or 0)
 

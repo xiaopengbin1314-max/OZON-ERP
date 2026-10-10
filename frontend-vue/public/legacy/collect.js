@@ -5197,7 +5197,7 @@ async function publishProduct(id, fromSaveAndPublish = false, storeId = null, op
   if (!product.title) missing.push('产品标题');
   if (!product.descriptionCategoryId) missing.push('商品类目');
   if (!product.typeId) missing.push('商品类型');
-  if (!product.mergeCode) missing.push('合并编号/SKU编码');
+  if (!product.mergeCode) missing.push('合并编号（型号名称）');
   if (!product.weight) missing.push('包裹重量');
   if (!product.images || product.images.length === 0) missing.push('产品图片');
   if (!product.price) missing.push('售价');
@@ -7714,12 +7714,13 @@ const MODEL_ATTR_DEFAULT = {
   required: true,
 };
 
-function generateMergeCode() {
+function generateMergeCode(sku) {
+  if (sku) return `AI-${sku}`;
   const now = new Date();
   const pad = n => String(n).padStart(2, '0');
   const ts = `${String(now.getFullYear()).slice(2)}${pad(now.getMonth() + 1)}${pad(now.getDate())}${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
   const rand = String(Math.floor(Math.random() * 1000000)).padStart(6, '0');
-  return `mz-${ts}-${rand}`;
+  return `AI-${ts}-${rand}`;
 }
 
 function buildModelNameField(container, attr) {
@@ -7727,7 +7728,10 @@ function buildModelNameField(container, attr) {
 
   const savedVal = (attr && attr.value) ? attr.value : '';
   let defaultVal = savedVal || (window._editingProduct?.mergeCode || '');
-  if (!defaultVal) defaultVal = generateMergeCode();
+  if (!defaultVal) {
+    const sku = window._editingProduct?.sku || window._editingProduct?.productId || '';
+    defaultVal = generateMergeCode(sku);
+  }
 
   container.innerHTML = `
     <div class="maoz-form-row attr-item attr-required" style="align-items:center;">

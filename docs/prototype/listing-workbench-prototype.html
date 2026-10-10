@@ -1,0 +1,234 @@
+﻿<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>制作中心 · 商品处理台（原型）</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  :root{
+    --bg:#f4f6f9; --card:#fff; --line:#e6eaf0; --txt:#1f2937; --sub:#8a94a6;
+    --brand:#2f6bff; --brand-weak:#eef3ff; --ok:#12a150; --warn:#e08a00; --err:#e5484d;
+  }
+  body{ font:13px/1.5 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif; color:var(--txt); background:#dfe3ea; display:flex; justify-content:center; padding:18px; }
+  .app{ width:1560px; height:880px; background:var(--bg); border-radius:10px; box-shadow:0 12px 40px rgba(20,30,50,.18); display:flex; overflow:hidden; }
+  /* ---------- sidebar ---------- */
+  .side{ width:170px; background:#fff; border-right:1px solid var(--line); padding:10px 0; flex:0 0 170px; }
+  .brand{ display:flex; align-items:center; gap:8px; padding:6px 14px 14px; font-weight:700; font-size:13px; }
+  .brand i{ width:20px;height:20px;border-radius:5px;background:var(--brand); display:inline-block; position:relative; }
+  .brand i::after{ content:""; position:absolute; inset:5px; border-radius:2px; background:#fff; }
+  .nav a{ display:flex; align-items:center; gap:8px; height:34px; padding:0 14px; color:#5b6472; text-decoration:none; font-size:12.5px; }
+  .nav a.on{ background:var(--brand-weak); color:var(--brand); font-weight:600; border-left:3px solid var(--brand); }
+  .nav span.dot{ width:6px;height:6px;border-radius:50%;background:#c6cdd8; }
+  .nav a.on span.dot{ background:var(--brand); }
+  /* ---------- main ---------- */
+  .main{ flex:1; display:flex; flex-direction:column; min-width:0; }
+  .banner{ margin:10px 12px 0; padding:8px 12px; background:#eaf7ee; border:1px solid #cdebd8; border-radius:6px; color:#1c7a45; font-size:12px; display:flex; gap:6px; align-items:center; }
+  .head{ padding:12px 14px 6px; display:flex; align-items:flex-start; justify-content:space-between; }
+  .head h1{ font-size:17px; font-weight:700; }
+  .head .sub{ color:var(--sub); font-size:11.5px; margin-top:2px; }
+  .btn{ border:1px solid var(--line); background:#fff; border-radius:5px; padding:5px 10px; font-size:12px; color:#4b5563; cursor:pointer; }
+  .btn.primary{ background:var(--brand); border-color:var(--brand); color:#fff; }
+  .btn.ghost{ background:transparent; }
+  .btn.sm{ padding:3px 8px; font-size:11.5px; }
+  .btn[disabled]{ opacity:.45; cursor:not-allowed; }
+  .switch{ width:34px;height:18px;border-radius:9px;background:var(--brand);position:relative;display:inline-block; }
+  .switch::after{ content:"";position:absolute;top:2px;right:2px;width:14px;height:14px;border-radius:50%;background:#fff; }
+  .chan{ margin:6px 12px 0; background:#fff; border:1px solid var(--line); border-radius:8px; padding:10px 12px; display:flex; align-items:center; justify-content:space-between; }
+  .chan .left{ display:flex; align-items:center; gap:10px; }
+  .chip{ background:#eef3ff; color:#2f6bff; border-radius:4px; padding:3px 8px; font-size:11.5px; }
+  .chan .right{ display:flex; align-items:center; gap:10px; color:var(--sub); font-size:11.5px; }
+  .toolbar{ margin:10px 12px 0; display:flex; align-items:center; gap:8px; }
+  .search{ flex:1; height:30px; border:1px solid var(--line); background:#fff; border-radius:6px; display:flex; align-items:center; padding:0 10px; color:#b3bac6; font-size:12px; }
+  .tabs{ margin:10px 12px 0; display:flex; align-items:center; gap:18px; font-size:12.5px; color:#5b6472; border-bottom:1px solid var(--line); }
+  .tabs b{ font-weight:600; }
+  .tabs .t{ padding-bottom:8px; }
+  .tabs .t.on{ color:var(--brand); border-bottom:2px solid var(--brand); font-weight:600; }
+  .tabs .acts{ margin-left:auto; display:flex; gap:8px; padding-bottom:6px; }
+  /* ---------- table ---------- */
+  .panel{ margin:0 12px 10px; background:#fff; border:1px solid var(--line); border-top:none; border-radius:0 0 8px 8px; flex:1; display:flex; flex-direction:column; min-height:0; }
+  table{ width:100%; border-collapse:collapse; }
+  thead th{ text-align:left; font-size:11.5px; color:#7b8494; font-weight:600; padding:9px 10px; border-bottom:1px solid var(--line); background:#fbfcfe; }
+  tbody td{ padding:9px 10px; border-bottom:1px solid #f2f4f8; vertical-align:top; font-size:12px; }
+  tbody tr:hover{ background:#fafbff; }
+  .prod{ display:flex; gap:9px; }
+  .thumb{ width:44px;height:44px;border-radius:5px;background:linear-gradient(135deg,#e8edf6,#d6dEEA); flex:0 0 44px; display:flex;align-items:center;justify-content:center;color:#9aa4b5;font-size:9px; }
+  .prod .ptitle{ max-width:250px; line-height:1.35; }
+  .tag{ display:inline-block; margin-top:3px; background:#fff3e8; color:#c96a12; border-radius:3px; padding:0 5px; font-size:10.5px; }
+  .tag.blue{ background:#eef3ff; color:#3a6ff0; }
+  .tag.gray{ background:#f2f4f8; color:#77808f; }
+  .imgs .row{ display:flex; gap:6px; align-items:center; margin-bottom:4px; font-size:11.5px; color:#5b6472; }
+  .imgs .row em{ font-style:normal; color:#98a1b0; width:30px; }
+  .bar{ flex:1; height:5px; border-radius:3px; background:#eef1f6; position:relative; overflow:hidden; }
+  .bar i{ position:absolute; left:0; top:0; bottom:0; border-radius:3px; background:var(--brand); }
+  .bar i.done{ background:var(--ok); }
+  .bar i.half{ background:var(--warn); }
+  .status .line{ line-height:1.45; }
+  .status .muted{ color:#98a1b0; font-size:11.5px; }
+  .status .ok{ color:var(--ok); }
+  .status .err{ color:var(--err); }
+  .ops{ display:flex; flex-wrap:nowrap; gap:6px; align-items:center; white-space:nowrap; }
+  .foot{ margin-top:auto; display:flex; align-items:center; justify-content:space-between; padding:8px 12px; border-top:1px solid var(--line); color:#7b8494; font-size:11.5px; }
+  .pager{ display:flex; gap:6px; align-items:center; }
+  .pager b{ color:#2f6bff; }
+  /* ---------- right panel ---------- */
+  .auto{ width:300px; flex:0 0 300px; background:#fff; border-left:1px solid var(--line); padding:12px; overflow:hidden; }
+  .auto h3{ font-size:13px; margin-bottom:10px; display:flex; justify-content:space-between; align-items:center; }
+  .auto .grp{ border:1px solid var(--line); border-radius:7px; padding:10px; margin-bottom:10px; }
+  .auto .grp .t{ font-size:11.5px; color:#7b8494; margin-bottom:8px; }
+  .row2{ display:flex; align-items:center; justify-content:space-between; padding:5px 0; font-size:12px; }
+  .slider{ flex:1; margin:0 8px; height:4px; background:#e9edf4; border-radius:2px; position:relative; }
+  .slider i{ position:absolute; left:0;top:0;bottom:0;width:62%;background:var(--brand);border-radius:2px; }
+  .slider u{ position:absolute; left:62%; top:-4px; width:12px;height:12px;border-radius:50%;background:#fff;border:2px solid var(--brand); }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand"><i></i>库上架 <span style="font-weight:400;color:#98a1b0;font-size:11px">v0.2.19</span></div>
+    <nav class="nav">
+      <a class="on"><span class="dot"></span>商品处理</a>
+      <a><span class="dot"></span>以图搜品</a>
+      <a><span class="dot"></span>智能板</a>
+      <a><span class="dot"></span>写入记录</a>
+      <a><span class="dot"></span>系统设置</a>
+    </nav>
+  </aside>
+  <section class="main">
+    <div class="banner">✔ 已从妙手公共采集箱导入 1 个商品，已进入自动生成队列</div>
+    <div class="head">
+      <div>
+        <h1>商品处理台</h1>
+        <div class="sub">引入自选商品 → AI 生成主图/细节图/标题 → 复核 → 写入</div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <button class="btn sm ghost">查看更新</button>
+        <button class="btn sm">✕</button>
+      </div>
+    </div>
+    <div class="chan">
+      <div class="left">
+        <span class="chip">Temu 半托管 · 半托 · 妙手未发布 · 图闻 96 张</span>
+        <span style="color:#98a1b0;font-size:11.5px">已进入自动生成队列</span>
+      </div>
+      <div class="right">
+        <span>上架与自动化</span><span class="switch"></span>
+        <button class="btn sm">检查新采集</button>
+      </div>
+    </div>
+    <div class="toolbar">
+      <div class="search">🔍 搜索商品标题</div>
+      <button class="btn sm">全部来源 ▾</button>
+      <button class="btn sm">更多筛选</button>
+    </div>
+    <div class="tabs">
+      <div class="t on">全部 <b>43</b></div>
+      <div class="t">待补图 <b>1</b></div>
+      <div class="t">可写入 <b>34</b></div>
+      <div class="t">处理失败 <b>0</b></div>
+      <div class="acts">
+        <button class="btn sm primary">AI处理(S)</button>
+        <button class="btn sm">补齐 9 张</button>
+        <button class="btn sm">写入妙手未发布 34</button>
+      </div>
+    </div>
+    <div class="panel">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:38px"><input type="checkbox" /></th>
+            <th style="width:360px">商品</th>
+            <th style="width:230px">图片</th>
+            <th style="width:230px">处理状态</th>
+            <th style="width:100px">更新时间</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><input type="checkbox" /></td>
+            <td><div class="prod"><div class="thumb">IMG</div><div><div class="ptitle">1件装罗马柱造型3D打印笔筒 PLA材质桌面收纳笔架 适用于办公桌书房学习桌</div><span class="tag gray">采集 09/22 19:00</span></div></div></td>
+            <td class="imgs">
+              <div class="row"><em>主图</em><div class="bar"><i style="width:50%"></i></div><span>4/8</span></div>
+              <div class="row"><em>SKU</em><div class="bar"><i class="half" style="width:35%"></i></div><span>生成中</span></div>
+            </td>
+            <td class="status"><div class="line">AI处理中</div><div class="muted">正在生成主图 4 张，等待写图片生成</div></td>
+            <td class="muted">09/22 19:07</td>
+            <td><div class="ops"><button class="btn sm">生成中</button><button class="btn sm ghost">✕</button><button class="btn sm ghost">查看</button></div></td>
+          </tr>
+          <tr>
+            <td><input type="checkbox" /></td>
+            <td><div class="prod"><div class="thumb">IMG</div><div><div class="ptitle">1件装女士彩色合成锆石耳钉 铜镀镀金月牙形 冷淡风简约通勤耳饰</div><span class="tag gray">采集 09/22 19:00</span></div></div></td>
+            <td class="imgs">
+              <div class="row"><em>主图</em><div class="bar"><i class="half" style="width:70%"></i></div><span>5/8</span></div>
+              <div class="row"><em>SKU</em><div class="bar"><i style="width:0%"></i></div><span>未生成</span></div>
+            </td>
+            <td class="status"><div class="line">AI处理中</div><div class="muted">正在生成，等待 AI 处理结果</div></td>
+            <td class="muted">09/22 19:08</td>
+            <td><div class="ops"><button class="btn sm">生成中</button><button class="btn sm ghost">✕</button><button class="btn sm ghost">查看</button></div></td>
+          </tr>
+          <tr>
+            <td><input type="checkbox" /></td>
+            <td><div class="prod"><div class="thumb">IMG</div><div><div class="ptitle">1件装大象抽象艺术摆件 现代风格雕塑摆件 家居装饰品</div><span class="tag gray">采集 09/22 19:00</span></div></div></td>
+            <td class="imgs">
+              <div class="row"><em>主图</em><div class="bar"><i class="done" style="width:100%"></i></div><span>8/8</span></div>
+              <div class="row"><em>SKU</em><div class="bar"><i class="done" style="width:100%"></i></div><span>已生成</span></div>
+            </td>
+            <td class="status"><div class="line ok">可写入</div><div class="muted">标题 中/英 已生成</div></td>
+            <td class="muted">09/22 19:10</td>
+            <td><div class="ops"><button class="btn sm primary">写入妙手</button><button class="btn sm ghost">查看</button></div></td>
+          </tr>
+          <tr>
+            <td><input type="checkbox" /></td>
+            <td><div class="prod"><div class="thumb">IMG</div><div><div class="ptitle">1件装剑麻磨砂甩蛋纹理餐垫 隔热垫 厨房餐桌垫</div><span class="tag gray">图片上传 09/22 14:32</span></div></div></td>
+            <td class="imgs">
+              <div class="row"><em>主图</em><div class="bar"><i class="done" style="width:100%"></i></div><span>6/6</span></div>
+              <div class="row"><em>SKU</em><span style="color:#98a1b0">未生成</span></div>
+            </td>
+            <td class="status"><div class="line err">写入失败</div><div class="muted">SKU标题属性[SkuId] 不合法</div></td>
+            <td class="muted">09/22 19:12</td>
+            <td><div class="ops"><button class="btn sm">重试写入</button><button class="btn sm ghost">查看</button></div></td>
+          </tr>
+          <tr>
+            <td><input type="checkbox" /></td>
+            <td><div class="prod"><div class="thumb">IMG</div><div><div class="ptitle">1件装磁性手机支架 桌面 MagSafe 兼容 TPU 保护壳</div><span class="tag gray">采集 09/22 19:13</span></div></div></td>
+            <td class="imgs">
+              <div class="row"><em>主图</em><div class="bar"><i class="done" style="width:100%"></i></div><span>8/8</span></div>
+              <div class="row"><em>SKU</em><div class="bar"><i class="half" style="width:40%"></i></div><span>生成中</span></div>
+            </td>
+            <td class="status"><div class="line ok">已写入 177 张</div><div class="muted">已写入第 1 次</div></td>
+            <td class="muted">09/22 19:14</td>
+            <td><div class="ops"><button class="btn sm">重新生成</button><button class="btn sm ghost">查看</button></div></td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="foot">
+        <span>当前待处理 43 个 · 已写入 175 个 · 共 1 页</span>
+        <div class="pager">每页 <b>50</b> ▾ &nbsp; 1/1 &nbsp; ‹ ›</div>
+      </div>
+    </div>
+  </section>
+  <aside class="auto">
+    <h3>上架与自动化设置 <span style="color:#98a1b0;font-size:11px">✕</span></h3>
+    <div class="grp">
+      <div class="t">生成设置</div>
+      <div class="row2"><span>图片总数</span><div class="slider"><i></i><u></u></div><b>8</b></div>
+      <div class="row2"><span>SKU 图设置</span><span class="switch"></span></div>
+    </div>
+    <div class="grp">
+      <div class="t">自动操作</div>
+      <div class="row2"><span>自动链接跟卖</span><span class="switch"></span></div>
+      <div class="row2"><span>使用妙手再分类随机属性</span><span class="switch"></span></div>
+      <div class="row2"><span>采集相似商品</span><span class="switch"></span></div>
+      <div class="row2"><span>自动生成图片 (image2)</span><span class="switch"></span></div>
+      <div class="row2"><span>AI 智能扫描</span><span class="switch"></span></div>
+      <div class="row2"><span>自动写入妙手</span><span class="switch"></span></div>
+    </div>
+    <div class="grp">
+      <div class="t">定时任务</div>
+      <div class="row2"><span>下次执行</span><b style="font-size:11.5px">2026/09/22 17:42</b></div>
+      <div class="row2"><span>当前待处理</span><b>43 个</b></div>
+    </div>
+  </aside>
+</div>
+</body>
+</html>

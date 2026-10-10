@@ -24,8 +24,8 @@ const total = ref(0)
 const busyIds = ref<Set<number>>(new Set())
 
 const statusTabs = [['', '全部'], ['pending', '待发布'], ['processing', '处理中'], ['published', '已发布'], ['failed', '失败'], ['cancelled', '已取消']] as const
-const labels: Record<string, string> = { pending: '待发布', processing: '处理中', published: '已发布', failed: '失败', cancelled: '已取消', published_with_errors: '有警告', skipped: '已跳过' }
-const classes: Record<string, string> = { pending: 'pending', processing: 'processing', published: 'published', failed: 'failed', cancelled: 'cancelled', published_with_errors: 'published', skipped: 'cancelled' }
+const labels: Record<string, string> = { pending: '待发布', processing: '处理中', published: '已发布', failed: '失败', cancelled: '已取消', published_with_errors: '部分异常', skipped: '已跳过' }
+const classes: Record<string, string> = { pending: 'pending', processing: 'processing', published: 'published', failed: 'failed', cancelled: 'cancelled', published_with_errors: 'failed', skipped: 'cancelled' }
 const selectedCount = computed(() => selected.value.size)
 function statusLabel(s: string) { return labels[s] || s }
 function statusClass(s: string) { return classes[s] || 'pending' }
@@ -86,6 +86,22 @@ function toggleOne(id: number, event: Event) { if ((event.target as HTMLInputEle
 function markBusy(id: number, value: boolean) { if (value) busyIds.value.add(id); else busyIds.value.delete(id) }
 async function submitOne(item: RecordItem) { markBusy(item.id, true); try { await http.post(`/api/publish-records/${item.id}/submit`); toast('发布任务已提交', 'success'); await load() } catch (e) { toast((e as Error).message, 'error') } finally { markBusy(item.id, false) } }
 async function refreshOne(item: RecordItem) { markBusy(item.id, true); try { await http.post(`/api/publish-records/${item.id}/refresh`); toast('状态已刷新', 'success'); await load() } catch (e) { toast((e as Error).message, 'error') } finally { markBusy(item.id, false) } }
+async function syncStockOne(item: RecordItem) {
+  markBusy(item.id, true)
+  try {
+    const res = await http.post<{ stockStatus?: string; error?: string }>(`/api/publish-records/${item.id}/sync-stock`)
+    if (res.data?.stockStatus === 'done') {
+      toast(`已成功设置库存为 ${item.stock}`, 'success')
+    } else {
+      toast(res.data?.error || '库存设置未全部成功，请查看提示', 'error')
+    }
+    await load()
+  } catch (e) {
+    toast((e as Error).message, 'error')
+  } finally {
+    markBusy(item.id, false)
+  }
+}
 async function retryOne(item: RecordItem) { markBusy(item.id, true); try { await http.post(`/api/publish/${item.publishTaskId}/retry`); toast('已重新排队', 'success'); await load() } catch (e) { toast((e as Error).message, 'error') } finally { markBusy(item.id, false) } }
 async function deleteOne(item: RecordItem) { if (!window.confirm(`确定删除发布记录「${item.title}」？`)) return; await http.delete(`/api/publish-records/${item.id}`); toast('记录已删除', 'success'); await load() }
 async function batchSubmit() { if (!selectedCount.value) return toast('请先选择记录', 'error'); try { const r = await http.post('/api/publish-records/batch/submit', { ids: Array.from(selected.value) }); toast(`已提交 ${r.data.count} 条记录`, 'success'); await load() } catch (e) { toast((e as Error).message, 'error') } }
@@ -141,10 +157,10 @@ onMounted(load)
               <div class="price-val">¥{{ Number(item.price || 0).toFixed(2) }}</div>
               <div class="stock-val-row" v-if="item.stock !== undefined && item.stock !== null">
                 <span class="stock-label">库存 {{ item.stock }}</span>
-                <span v-if="item.stockStatus === 'done'" class="stock-badge success">已设置</span>
-                <span v-else-if="item.stockStatus === 'failed'" class="stock-badge failed" title="设置库存失败">设置失败</span>
-                <span v-else-if="item.stockStatus === 'no_warehouse'" class="stock-badge pending">无仓库</span>
-                <span v-else-if="item.status === 'published' && !item.stockStatus" class="stock-badge pending">待设置</span>
+                <span v-if="item.stockStatus === 'done'" class="stock-badge success" title="库存已成功设置到 Ozon 仓库">已设置</span>
+                <span v-else-if="item.stockStatus === 'failed'" class="stock-badge failed" :title="item.error || '库存设置失败'">设置失败</span>
+                <span v-else-if="item.stockStatus === 'no_warehouse'" class="stock-badge pending" title="未配置有效仓库">无仓库</span>
+                <span v-else class="stock-badge pending" title="待向 Ozon 仓库设置库存">待设置</span>
               </div>
             </td>
             <td><span class="store-badge">{{ item.storeName || "未指定" }}</span></td>
@@ -160,7 +176,8 @@ onMounted(load)
               <div class="action-btns">
                 <button class="action-link" @click="openEdit(item)">编辑</button>
                 <button v-if="item.status==='pending'" class="action-link" :disabled="busyIds.has(item.id)" @click="submitOne(item)">提交</button>
-                <button v-if="item.status==='processing'" class="action-link" :disabled="busyIds.has(item.id)" @click="refreshOne(item)">刷新</button>
+                <button v-if="item.ozonTaskId" class="action-link" :disabled="busyIds.has(item.id)" @click="refreshOne(item)">刷新</button>
+                <button v-if="item.stock !== undefined && item.stock !== null && item.stockStatus !== 'done' && (item.ozonProductId || item.status === 'published' || item.status === 'published_with_errors')" class="action-link" :disabled="busyIds.has(item.id)" @click="syncStockOne(item)">设置库存</button>
                 <button v-if="item.status==='failed' || item.status==='published_with_errors'" class="action-link" :disabled="busyIds.has(item.id)" @click="item.publishTaskId ? retryOne(item) : submitOne(item)">重试</button>
                 <button class="action-link danger" @click="deleteOne(item)"><Trash2 :size="13" /></button>
               </div>

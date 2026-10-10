@@ -24,6 +24,7 @@ import erp.modules.online_products.models  # noqa: F401,E402
 import erp.modules.catalog.models  # noqa: F401,E402
 import erp.modules.publish.models  # noqa: F401,E402
 import erp.modules.system.models  # noqa: F401,E402
+import erp.modules.orders.models  # noqa: F401,E402
 from erp.core.database import Base, get_session  # noqa: E402
 from erp.modules.category.router import router as category_router  # noqa: E402
 from erp.modules.media import service as media_service  # noqa: E402
@@ -37,6 +38,7 @@ from erp.modules.auth.router import router as auth_router  # noqa: E402
 from erp.modules.ai.router import router as ai_router  # noqa: E402
 from erp.modules.dashboard.router import router as dashboard_router  # noqa: E402
 from erp.modules.system.router import router as system_router  # noqa: E402
+from erp.modules.orders.router import router as orders_router  # noqa: E402
 
 # 导入 store 的 manifest 以触发 bootstrap：它把「DB 店铺凭据 → ozon_client」和
 # 「店铺币种 → pricing」两个接缝注册上。直接 import router 会绕过 manifest，
@@ -94,6 +96,7 @@ def api_env(tmp_path, monkeypatch):
     app.include_router(ai_router)
     app.include_router(dashboard_router)
     app.include_router(system_router)
+    app.include_router(orders_router)
     app.dependency_overrides[get_session] = override_get_session
     with TestClient(app) as client:
         yield {"client": client, "factory": factory}

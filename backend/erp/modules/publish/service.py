@@ -11,6 +11,7 @@ from sqlalchemy import func, select
 from ...core.database import session_scope
 from ...core.jobs import jobs
 from ...shared import ozon_client
+from ...shared.ozon_error_translator import translate_error_items, translate_ozon_error
 from ..catalog import service as catalog_service
 from ..store import service as store_service
 from . import payload as payload_assembly
@@ -23,21 +24,45 @@ TERMINAL={'published','failed','cancelled','published_with_errors'}
 def now(): return datetime.now()
 def task_dict(row):
     ids = row.ozon_product_ids or []
+    err = translate_ozon_error(row.error)
+    errors = translate_error_items(row.errors)
     # 老采集页靠 message 里的 "Ozon ID: xxx" 回填商品 ID（collect.js:5028），保留该格式
     if row.status == 'published':
         message = f'发布成功 (Ozon ID: {ids[0]})' if ids else '发布成功'
     elif row.status == 'published_with_errors':
         message = f'已创建但需修正 (Ozon ID: {ids[0]})' if ids else '已创建但需修正'
     elif row.status == 'skipped':
-        message = row.error or 'Ozon 已跳过该商品'
+        message = err or 'Ozon 已跳过该商品'
     elif row.status == 'failed':
-        message = row.error or '发布失败'
+        message = err or '发布失败'
     elif row.status == 'processing':
         message = 'Ozon 处理中'
     else:
         message = '等待提交'
-    return {'id':row.id,'productId':row.product_id,'platform':row.platform,'storeId':row.store_id,'status':row.status,'publishMode':row.publish_mode,'priceOffset':row.price_offset,'ozonTaskId':row.ozon_task_id,'ozonProductIds':ids,'progress':row.progress or {},'error':row.error,'errors':row.errors or [],'message':message,'createdAt':row.created_at,'updatedAt':row.updated_at}
+    return {
+        'id': row.id,
+        'productId': row.product_id,
+        'platform': row.platform,
+        'storeId': row.store_id,
+        'status': row.status,
+        'publishMode': row.publish_mode,
+        'priceOffset': row.price_offset,
+        'ozonTaskId': row.ozon_task_id,
+        'ozonProductIds': ids,
+        'progress': row.progress or {},
+        'error': err,
+        'errors': errors,
+        'message': message,
+        'createdAt': row.created_at,
+        'updatedAt': row.updated_at,
+        'stock': getattr(row, 'stock', None),
+        'stockStatus': getattr(row, 'stock_status', None),
+        'warehouseId': getattr(row, 'warehouse_id', None),
+    }
+
 def record_dict(row, task=None):
+    err = translate_ozon_error(row.error)
+    errors = translate_error_items(row.errors)
     data = {
         'id': row.id,
         'productId': row.product_id,
@@ -55,8 +80,8 @@ def record_dict(row, task=None):
         'publishTaskId': row.publish_task_id,
         'ozonProductId': row.ozon_product_id,
         'ozonTaskId': row.ozon_task_id,
-        'error': row.error,
-        'errors': row.errors or [],
+        'error': err,
+        'errors': errors,
         'note': row.note,
         'createdAt': row.created_at,
         'updatedAt': row.updated_at,
@@ -321,6 +346,8 @@ def _execute_task(task_id):
         try:
             task.status='processing';task.progress={'step':'building_payload'};task.updated_at=now()
             product=catalog_service.find_by_id(session,task.product_id)
+            if not product:
+                raise ValueError(f'关联的采集箱商品不存在（可能已被删除）：{task.product_id}')
             cid,key,_=_store_creds(session,task.store_id)
             if not cid or not key: raise ValueError('目标店铺未配置有效 Ozon API 凭证')
             items, diagnostics = _prepare_product_for_publish(
@@ -331,14 +358,22 @@ def _execute_task(task_id):
             result = _submit_with_retry(adapter, items, cid, key)
             payload=result.get('result') or result
             task.ozon_task_id=str(payload.get('task_id') or '') or None
+            task.error = None
+            task.errors = []
             task.progress={'step':'submitted','item_count':len(items),'diagnostics':diagnostics}
-            if record: record.status='processing';record.ozon_task_id=task.ozon_task_id
+            if record:
+                record.status='processing'
+                record.ozon_task_id=task.ozon_task_id
+                record.error = None
+                record.errors = []
             catalog_service.update_product(session, task.product_id, {'status': 'scheduled', 'publishStatus': 'processing', 'publishTaskId': task.id})
             if not task.ozon_task_id:
                 # Ozon 未返回 task_id 说明提交未成功（旧版同样视为失败并允许重试），
                 # 不能当成功，否则"没提交上"会被显示为已发布。
                 raise ValueError('Ozon API 未返回 task_id，提交未成功，请重试')
         except Exception as exc:
+            import traceback
+            traceback.print_exc()
             task.status='failed';task.error=str(exc);task.errors=[str(exc)];task.progress={'step':'failed'}
             catalog_service.update_product(session, task.product_id, {'status': 'unpublished', 'publishStatus': 'failed', 'publishTaskId': task.id})
             if record: record.status='failed';record.error=str(exc);record.errors=[str(exc)]
@@ -437,7 +472,7 @@ def list_stores_publish_options(session):
 def _apply_stock_if_configured(session, task, items, cid, key):
     """发布成功且任务填了库存/仓库时，自动调 /v2/products/stocks 设库存。
 
-    顺序硬约束：先 import → 审核通过 → 才能设库存（本函数只在 published 后调用）。
+    顺序硬约束：先 import → 审核通过 → 才能设库存。
     """
     if task.stock is None:
         return
@@ -445,13 +480,21 @@ def _apply_stock_if_configured(session, task, items, cid, key):
         task.stock_status = 'no_warehouse'
         return
     rows = []
-    for entry in items:
+    for entry in (items or []):
         pid = entry.get('product_id') or entry.get('productId')
         offer = entry.get('offer_id') or entry.get('offerId')
         if not pid and not offer:
             continue
         rows.append({'offer_id': str(offer or ''), 'product_id': int(pid) if pid else None,
                      'stock': int(task.stock), 'warehouse_id': int(task.warehouse_id)})
+    if not rows and task.ozon_product_ids:
+        for pid in task.ozon_product_ids:
+            rows.append({
+                'offer_id': '',
+                'product_id': int(pid) if str(pid).isdigit() else None,
+                'stock': int(task.stock),
+                'warehouse_id': int(task.warehouse_id)
+            })
     if not rows:
         task.stock_status = 'no_product'
         return
@@ -461,81 +504,165 @@ def _apply_stock_if_configured(session, task, items, cid, key):
         ok = all((r.get('updated') and not r.get('errors')) for r in result_rows) and bool(result_rows)
         task.stock_status = 'done' if ok else 'failed'
         if not ok:
-            errs = [e.get('message') for r in result_rows for e in (r.get('errors') or [])]
-            task.error = (task.error or '') + (' 库存设置失败: ' + '; '.join([str(x) for x in errs if x]) if errs else ' 库存设置未全部成功')
+            raw_errs = [e.get('message') or e.get('code') for r in result_rows for e in (r.get('errors') or [])]
+            translated_errs = translate_error_items(raw_errs)
+            stock_msg = '；'.join(translated_errs) if translated_errs else '库存设置未全部成功'
+            task.error = (task.error + '；' if task.error else '') + f'库存设置失败: {stock_msg}'
+        else:
+            # 清理历史库存错误信息
+            if task.error and ('库存设置失败' in task.error or '库存同步失败' in task.error):
+                cleaned = [p for p in task.error.split('；') if '库存设置失败' not in p and '库存同步失败' not in p]
+                task.error = '；'.join(cleaned) if cleaned else None
     except Exception as exc:  # noqa: BLE001 - 库存失败不影响已发布状态
         task.stock_status = 'failed'
-        task.error = (task.error or '') + f' 库存设置异常: {type(exc).__name__}: {str(exc)[:120]}'
+        err_msg = translate_ozon_error(str(exc))
+        task.error = (task.error + '；' if task.error else '') + f'库存设置异常: {err_msg}'
 
 
-def refresh_task(session,task_id):
-    task=session.get(PublishTask,task_id)
-    if not task: raise ValueError('发布任务不存在')
-    if not task.ozon_task_id:return task_dict(task)
-    cid,key,_=_store_creds(session,task.store_id)
-    if not cid or not key: raise ValueError('目标店铺未配置有效 Ozon API 凭证')
+def refresh_task(session, task_id):
+    task = session.get(PublishTask, task_id)
+    if not task:
+        raise ValueError('发布任务不存在')
+    if not task.ozon_task_id:
+        return task_dict(task)
+    cid, key, _ = _store_creds(session, task.store_id)
+    if not cid or not key:
+        raise ValueError('目标店铺未配置有效 Ozon API 凭证')
     try:
-        result=get_adapter(task.platform).status(task.ozon_task_id,client_id=cid,api_key=key)
-        items=(result.get('result') or {}).get('items') or []
-        statuses=[str(x.get('status','')).lower() for x in items]
+        result = get_adapter(task.platform).status(task.ozon_task_id, client_id=cid, api_key=key)
+        items = (result.get('result') or {}).get('items') or []
+        statuses = [str(x.get('status', '')).lower() for x in items]
         ozon_ids = [str(x.get('product_id') or x.get('productId') or '') for x in items if x.get('product_id') or x.get('productId')]
         if ozon_ids:
             task.ozon_product_ids = ozon_ids
-        # 逐项错误明细（Ozon 对每个 item 返回 errors），老版会展示在发布记录里
+
+        # 逐项错误明细（检测是否有 fatal/error 级别错误）
         item_errors = []
+        has_fatal_error = False
         for entry in items:
             for err in (entry.get('errors') or []):
-                text = err.get('message') or err.get('code') or str(err)
+                lvl = str(err.get('level') or '').lower()
+                if lvl in ('error', 'critical', 'fatal', 'error_level_error'):
+                    has_fatal_error = True
+                text = err.get('message') or err.get('description') or err.get('code') or str(err)
                 if text:
                     item_errors.append(str(text))
-        if item_errors:
-            task.errors = item_errors
+
+        # 若已分配 Ozon Product ID，进一步探测 Ozon 官方审核状态（机审/人工审核结果）
+        if ozon_ids:
+            try:
+                first_pid = int(ozon_ids[0]) if str(ozon_ids[0]).isdigit() else None
+                if first_pid:
+                    p_info = ozon_client.get_product_info(product_id=first_pid, client_id=cid, api_key=key)
+                    p_statuses = p_info.get('statuses') or {}
+                    mod_status = str(p_statuses.get('moderate_status') or p_statuses.get('status_failed') or '').lower()
+                    if mod_status in ('declined', 'failed', 'rejected'):
+                        has_fatal_error = True
+                    for p_err in (p_info.get('errors') or []):
+                        lvl = str(p_err.get('level') or '').lower()
+                        if lvl in ('error', 'critical', 'fatal', 'error_level_error') or mod_status in ('declined', 'failed'):
+                            has_fatal_error = True
+                        p_texts = p_err.get('texts') or {}
+                        desc = p_texts.get('description') or p_texts.get('message') or p_err.get('code') or ''
+                        if desc and desc not in item_errors:
+                            item_errors.append(str(desc))
+            except Exception:
+                pass
+
+        translated_errors = translate_error_items(item_errors)
+        if translated_errors:
+            task.errors = translated_errors
+
         ok_statuses = {'imported', 'active', 'completed'}
         bad_statuses = {'error', 'failed', 'rejected'}
 
-        # 核心判断：Ozon 分配了有效 product_id 且没有字段错误时，即使 import/info 标记 skipped 也代表已建卡就绪
-        has_valid_product = bool(ozon_ids and not item_errors)
-
-        if (statuses and all(x in ok_statuses for x in statuses)) or has_valid_product:
-            if not item_errors:
+        # 核心判断：如果包含 fatal 错误，或者状态属于 error/failed/rejected，说明 Ozon 未建卡成功
+        if has_fatal_error or any(x in bad_statuses for x in statuses):
+            task.status = 'failed'
+            task.error = '；'.join(translated_errors[:3]) or 'Ozon 建卡校验失败'
+            catalog_service.update_product(session, task.product_id, {'status': 'unpublished', 'publishStatus': 'failed', 'publishTaskId': task.id})
+        elif (statuses and all(x in ok_statuses for x in statuses)) or ozon_ids:
+            if not translated_errors:
                 task.status = 'published'
                 task.error = None
                 catalog_service.update_product(session, task.product_id, {'status': 'published', 'publishStatus': 'published', 'publishTaskId': task.id, 'ozonProductId': ozon_ids[0] if ozon_ids else None})
-                _apply_stock_if_configured(session, task, items, cid, key)
             else:
                 task.status = 'published_with_errors'
-                task.error = '; '.join(item_errors[:3])
+                task.error = '；'.join(translated_errors[:3])
                 catalog_service.update_product(session, task.product_id, {'status': 'published', 'publishStatus': 'published', 'publishTaskId': task.id, 'ozonProductId': ozon_ids[0] if ozon_ids else None})
+
+            # 只要商品分配了 Ozon Product ID 且任务配置了库存，就尝试同步库存
+            if task.stock is not None and task.stock_status != 'done':
+                _apply_stock_if_configured(session, task, items, cid, key)
         elif statuses and all(x in {'skipped'} for x in statuses):
-            # 无有效 product_id 且被 Ozon 跳过
             task.status = 'skipped'
-            task.error = '; '.join(item_errors) or 'Ozon 已跳过该商品（未分配商品ID）'
-            catalog_service.update_product(session, task.product_id, {'status': 'unpublished', 'publishStatus': 'failed', 'publishTaskId': task.id})
-        elif any(x in ok_statuses for x in statuses) and (item_errors or any(x in bad_statuses for x in statuses)):
-            # 部分成功且带错误明细：商品已创建，但需要人工修正
-            task.status='published_with_errors';task.error='; '.join(item_errors[:3])
-            catalog_service.update_product(session, task.product_id, {'status': 'published', 'publishStatus': 'published', 'publishTaskId': task.id, 'ozonProductId': ozon_ids[0] if ozon_ids else None})
-        elif any(x in bad_statuses for x in statuses):
-            task.status='failed';task.error='; '.join(item_errors) or '; '.join(statuses)
+            task.error = '；'.join(translated_errors) or 'Ozon 已跳过该商品（未分配商品ID）'
             catalog_service.update_product(session, task.product_id, {'status': 'unpublished', 'publishStatus': 'failed', 'publishTaskId': task.id})
         else:
-            task.status='processing'
+            task.status = 'processing'
             catalog_service.update_product(session, task.product_id, {'status': 'scheduled', 'publishStatus': 'processing', 'publishTaskId': task.id})
-        task.progress={'step':'polled','statuses':statuses,'ozonProductIds':ozon_ids};task.updated_at=now()
-        rec=session.scalar(select(PublishRecord).where(PublishRecord.publish_task_id==task.id))
-        if rec:
-            rec.status=task.status;rec.error=task.error
-            if ozon_ids: rec.ozon_product_id=ozon_ids[0]
-    except ozon_client.OzonAPIError as exc: raise ValueError(exc.message) from exc
-    session.flush();return task_dict(task)
 
-def retry_task(session,task_id):
-    task=session.get(PublishTask,task_id)
-    if not task:raise ValueError('发布任务不存在')
-    if task.status!='failed':raise ValueError('只有失败任务可以重试')
-    task.status='pending';task.error=None;task.errors=[];task.ozon_task_id=None;task.progress={'step':'retry_queued'};session.flush()
+        task.progress = {'step': 'polled', 'statuses': statuses, 'ozonProductIds': ozon_ids}
+        task.updated_at = now()
+        rec = session.scalar(select(PublishRecord).where(PublishRecord.publish_task_id == task.id))
+        if rec:
+            rec.status = task.status
+            rec.error = task.error
+            rec.errors = task.errors
+            if ozon_ids:
+                rec.ozon_product_id = ozon_ids[0]
+    except ozon_client.OzonAPIError as exc:
+        raise ValueError(translate_ozon_error(exc.message)) from exc
+    session.flush()
+    return task_dict(task)
+
+
+def retry_task(session, task_id):
+    task = session.get(PublishTask, task_id)
+    if not task:
+        raise ValueError('发布任务不存在')
+    if task.status not in ('failed', 'published_with_errors', 'skipped'):
+        raise ValueError('只有失败或未完全成功的任务可以重试')
+    task.status = 'pending'
+    task.error = None
+    task.errors = []
+    task.ozon_task_id = None
+    task.progress = {'step': 'retry_queued'}
+    session.flush()
     catalog_service.update_product(session, task.product_id, {'status': 'scheduled', 'publishStatus': 'pending', 'publishTaskId': task.id})
-    jobs.submit('publish',f'重试发布 {task.product_id}',lambda:_execute_task(task.id))
+    jobs.submit('publish', f'重试发布 {task.product_id}', lambda: _execute_task(task.id))
+    return task_dict(task)
+
+
+def sync_task_stock(session, task_id):
+    """为指定发布任务独立触发库存同步。"""
+    task = session.get(PublishTask, task_id)
+    if not task:
+        raise ValueError('发布任务不存在')
+    if task.stock is None:
+        raise ValueError('该任务未配置库存数量')
+    if not task.warehouse_id:
+        raise ValueError('该任务未配置仓库 ID')
+    cid, key, _ = _store_creds(session, task.store_id)
+    if not cid or not key:
+        raise ValueError('目标店铺未配置有效 Ozon API 凭证')
+
+    items = []
+    if task.ozon_task_id:
+        try:
+            res = get_adapter(task.platform).status(task.ozon_task_id, client_id=cid, api_key=key)
+            items = (res.get('result') or {}).get('items') or []
+            ozon_ids = [str(x.get('product_id') or x.get('productId') or '') for x in items if x.get('product_id') or x.get('productId')]
+            if ozon_ids:
+                task.ozon_product_ids = ozon_ids
+        except Exception:
+            pass
+
+    _apply_stock_if_configured(session, task, items, cid, key)
+    rec = session.scalar(select(PublishRecord).where(PublishRecord.publish_task_id == task.id))
+    if rec:
+        rec.error = task.error
+    session.flush()
     return task_dict(task)
 
 

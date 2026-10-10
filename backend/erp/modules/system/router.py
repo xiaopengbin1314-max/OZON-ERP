@@ -8,6 +8,8 @@ from ...core.config import APP_NAME, APP_VERSION
 from ...core.database import get_session, ping
 from .models import Notice, OzonSkuData
 from .service import get_system_capabilities
+from ...capabilities.registry import capability_catalog
+from ...capabilities.sellersprite import config as sprite_config
 
 router=APIRouter(tags=['system'])
 
@@ -15,6 +17,41 @@ router=APIRouter(tags=['system'])
 def system_capabilities():
     """获取工业级微内核状态与 8 大核心领域技能引擎能力看板数据。"""
     return get_system_capabilities()
+
+@router.get('/api/system/capabilities/detail')
+def system_capability_detail():
+    """只返回能力层（生图 / 文案 / 卖家精灵）的元数据与真实健康探测结果。"""
+    items = capability_catalog(probe=True)
+    return {'capabilities': items, 'total': len(items)}
+
+
+@router.post('/api/system/capabilities/probe')
+def system_capability_probe():
+    """强制重新探测所有能力（系统状态页的"重新探测"按钮）。"""
+    items = capability_catalog(probe=True)
+    return {'capabilities': items, 'total': len(items)}
+
+
+@router.get('/api/system/skills/sellersprite/config')
+def get_sellersprite_config():
+    """卖家精灵技能配置（API Key 已掩码，不返回明文）。"""
+    return sprite_config.load_config()
+
+
+@router.put('/api/system/skills/sellersprite/config')
+def update_sellersprite_config(body: dict[str, Any]):
+    """更新卖家精灵配置。api_key 传掩码或空串表示不修改。"""
+    try:
+        return sprite_config.save_config(body or {})
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post('/api/system/skills/sellersprite/config/clear-key')
+def clear_sellersprite_key():
+    """清空卖家精灵 API Key。"""
+    return sprite_config.clear_api_key()
+
 
 @router.get('/api/system/info')
 def system_info():

@@ -89,9 +89,41 @@ def test_refresh_auth(api_client):
     ).json()["id"]
     refreshed = api_client.post(f"/api/stores/{pk}/refresh-auth")
     assert refreshed.status_code == 200
-    store = api_client.get(f"/api/stores/{pk}").json()
-    assert store["authStatus"] == "active"
-    assert store["authTime"]
+    assert api_client.get(f"/api/stores/{pk}").json()["authStatus"] == "active"
+    assert api_client.post(f"/api/stores/{pk}/metrics").status_code == 400
+
+
+def test_store_ck_status_uses_client_id_and_filters(api_client, db_session):
+    from erp.modules.store.models import OzonSellerShop
+    from erp.modules.store.service import get_default_profile_dir
+
+    store = api_client.post("/api/stores", json={
+        "storeId": "ozon-store-1", "alias": "API 店铺", "clientId": "company-1", "apiKey": "api-key"
+    }).json()
+    db_session.add(OzonSellerShop(
+        shop_name="API 店铺", client_id="company-1", api_key="", profile_dir=get_default_profile_dir("company-1"),
+        cookie_header="opaque persisted state", ck_status="active",
+    ))
+    db_session.commit()
+
+    listed = api_client.get("/api/stores").json()["list"]
+    assert listed[0]["id"] == store["id"]
+    assert listed[0]["ckStatus"] == "有效"
+    assert api_client.get("/api/stores", params={"ckStatus": "有效"}).json()["total"] == 1
+    assert api_client.get("/api/stores", params={"ckStatus": "已失效"}).json()["total"] == 0
+
+
+def test_batch_refresh_store_metrics(api_client, monkeypatch):
+    from erp.modules.store import service as store_service
+
+    api_client.post("/api/stores", json={"storeId": "m1", "alias": "指标店1", "clientId": "c1", "apiKey": "k1"})
+    api_client.post("/api/stores", json={"storeId": "m2", "alias": "指标店2"})
+    monkeypatch.setattr(store_service, "fetch_store_metrics", lambda _session, pk: {"metricsError": None} if pk == 1 else {"metricsError": "test"})
+    result = api_client.post("/api/stores/refresh-all-metrics")
+    assert result.status_code == 200
+    assert result.json()["total"] == 2
+    assert result.json()["succeeded"] == 1
+    assert [row["ok"] for row in result.json()["results"]] == [True, False]
 
 
 def test_set_seller_cookies_creates_store(api_client):

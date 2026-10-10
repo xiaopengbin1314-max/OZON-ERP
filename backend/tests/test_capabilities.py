@@ -1,0 +1,127 @@
+"""能力层（生图 / 文案 / 卖家精灵）契约与注册表测试。"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+import pytest  # noqa: E402
+
+from erp.capabilities.bootstrap import bootstrap_capabilities  # noqa: E402
+from erp.capabilities.contracts import (  # noqa: E402
+    CapabilityDescriptor,
+    CapabilityError,
+    CapabilityHealth,
+    CapabilityNotFound,
+)
+from erp.capabilities.registry import (  # noqa: E402
+    capability_catalog,
+    capability_summary,
+    get_capability,
+    probe_capability,
+    register_capability,
+    reset_registry,
+)
+
+EXPECTED_KEYS = ("copy_generation", "image_generation", "sellersprite")
+
+
+@pytest.fixture(autouse=True)
+def _clean_registry():
+    """每个用例前后都还原成内置三能力，避免相互污染。"""
+    reset_registry()
+    bootstrap_capabilities()
+    yield
+    reset_registry()
+    bootstrap_capabilities()
+
+
+def test_bootstrap_registers_builtin_capabilities():
+    # bootstrap 返回注册顺序（声明顺序），catalog 按 key 排序，两者不同属预期
+    assert set(bootstrap_capabilities()) == set(EXPECTED_KEYS)
+
+
+def test_capability_descriptor_contract_complete():
+    for key in EXPECTED_KEYS:
+        port = get_capability(key)
+        d = port.descriptor
+        assert isinstance(d, CapabilityDescriptor)
+        assert d.key == key and d.name and d.category and d.version
+        assert d.description
+        assert d.channels, f"{key} 必须声明至少一个通道"
+
+
+def test_catalog_exposes_real_health_probe():
+    """健康状态必须来自 probe，取值受限于四态。"""
+    items = capability_catalog(probe=True)
+    assert [i["key"] for i in items] == list(EXPECTED_KEYS)
+    for item in items:
+        health = item["health"]
+        assert health["state"] in {"ready", "degraded", "unconfigured", "unavailable"}
+        assert health["checked_at"], "探测结果必须带时间戳"
+
+
+def test_capability_summary_counts_match_catalog():
+    items = capability_catalog(probe=True)
+    summary = capability_summary(items)
+    assert summary["total"] == len(items)
+    assert sum(summary["counts"].values()) == len(items)
+    assert summary["unconfigured"] == summary["counts"].get("unconfigured", 0)
+
+
+def test_duplicate_registration_is_rejected():
+    port = get_capability("copy_generation")
+    with pytest.raises(ValueError, match="重复注册"):
+        register_capability(port)
+
+
+def test_unknown_capability_raises_not_found():
+    with pytest.raises(CapabilityNotFound):
+        get_capability("not_a_real_capability")
+
+
+def test_probe_exception_degrades_without_crashing():
+    """探测抛异常时降级为 unavailable，看板不得整体崩掉。"""
+    class Broken:
+        descriptor = CapabilityDescriptor(
+            key="broken_probe", name="坏探测", category="测试", version="0.0.1", description="仅测试"
+        )
+
+        def probe(self):
+            raise RuntimeError("模拟探测失败")
+
+    health = probe_capability(Broken())
+    assert health.state == "unavailable"
+    assert "模拟探测失败" in health.detail
+
+
+def test_sellersprite_unconfigured_by_default():
+    """未启用时必须是 unconfigured，不能假装 ready。"""
+    port = get_capability("sellersprite")
+    assert port.probe().state in {"unconfigured", "degraded"}
+
+
+def test_sellersprite_rejects_blank_asin():
+    port = get_capability("sellersprite")
+    with pytest.raises(CapabilityError):
+        port.fetch_competitor("")
+
+
+def test_copy_generation_rejects_unknown_kind():
+    port = get_capability("copy_generation")
+    with pytest.raises(CapabilityError) as exc:
+        port.generate("not_a_kind", "商品信息")
+    assert exc.value.kind == "invalid_request"
+
+
+def test_image_generation_prompt_required():
+    """空 prompt 必须被上游拦住（保持既有 media 行为）。"""
+    port = get_capability("image_generation")
+    from erp.modules.media.ai_image import AIImageError
+
+    with pytest.raises(CapabilityError):
+        port.generate(None, "")
+    assert AIImageError is not None

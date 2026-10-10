@@ -15,7 +15,14 @@ backend/data/backup_*/
 backend/data/*.db
 backend/data/uploads/
 backend/data/gallery/
+backend/data/ozon_profiles/
 backend/uploads/
+
+# 身份浏览器截图：含真实 Ozon 账号页面/邮箱，禁止入库
+backend/data/identity_shots/
+
+# 大体积参考素材（视频抽帧），仅本地留存
+docs/videos/
 
 # 密钥与本地环境
 .env

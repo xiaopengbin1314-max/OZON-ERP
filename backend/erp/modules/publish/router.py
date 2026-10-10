@@ -5,7 +5,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from ...core.database import get_session
 from . import service
-from .models import PublishRecord
+from .models import PublishRecord, PublishTask
 
 router = APIRouter(tags=['publish'])
 
@@ -98,6 +98,19 @@ def retry_publish(task_id: str, session: Session = Depends(get_session)):
     try: return service.retry_task(session, task_id)
     except ValueError as exc: _error(exc)
 
+@router.post('/api/publish/{task_id}/sync-stock', summary='手动同步任务库存到 Ozon')
+def sync_publish_stock(task_id: str, session: Session = Depends(get_session)):
+    try: return service.sync_task_stock(session, task_id)
+    except ValueError as exc: _error(exc)
+
+@router.post('/api/publish-records/{record_id}/sync-stock', summary='手动同步记录库存到 Ozon')
+def sync_record_stock(record_id: int, session: Session = Depends(get_session)):
+    row = session.get(PublishRecord, record_id)
+    if not row: raise HTTPException(status_code=404, detail='发布记录不存在')
+    if not row.publish_task_id: raise HTTPException(status_code=400, detail='该记录无关联发布任务')
+    try: return service.sync_task_stock(session, row.publish_task_id)
+    except ValueError as exc: _error(exc)
+
 @router.get('/api/publish-records', summary='发布记录列表')
 def list_records(page: int=Query(1,ge=1), pageSize: int=Query(20,le=200), status: str='', keyword: str='', storeId: int|None=None, session: Session=Depends(get_session)):
     items,total=service.list_records(session,status,keyword,storeId,page,pageSize)
@@ -136,7 +149,8 @@ def batch_create_records(body: BatchRecords, session: Session=Depends(get_sessio
 def get_record(record_id: int, session: Session=Depends(get_session)):
     row=session.get(PublishRecord,record_id)
     if not row: raise HTTPException(status_code=404, detail='发布记录不存在')
-    return service.record_dict(row)
+    task = session.get(PublishTask, row.publish_task_id) if row.publish_task_id else None
+    return service.record_dict(row, task=task)
 
 @router.put('/api/publish-records/{record_id}', summary='更新发布记录')
 def update_record(record_id: int, body: dict[str,Any], session: Session=Depends(get_session)):
@@ -147,7 +161,9 @@ def update_record(record_id: int, body: dict[str,Any], session: Session=Depends(
         col=field_map.get(key,key)
         if col in {'id','created_at','updated_at'}: continue
         if hasattr(row,col): setattr(row,col,value)
-    row.updated_at=service.now(); session.flush(); return service.record_dict(row)
+    row.updated_at=service.now(); session.flush()
+    task = session.get(PublishTask, row.publish_task_id) if row.publish_task_id else None
+    return service.record_dict(row, task=task)
 
 @router.delete('/api/publish-records/{record_id}', summary='删除发布记录')
 def delete_record(record_id:int, session:Session=Depends(get_session)):
@@ -169,7 +185,9 @@ def submit_record(record_id:int, session:Session=Depends(get_session)):
 def refresh_record(record_id:int, session:Session=Depends(get_session)):
     row=session.get(PublishRecord,record_id)
     if not row:raise HTTPException(status_code=404,detail='发布记录不存在')
-    if not row.ozon_task_id:return service.record_dict(row)
+    if not row.ozon_task_id:
+        task = session.get(PublishTask, row.publish_task_id) if row.publish_task_id else None
+        return service.record_dict(row, task=task)
     try:
         task=service.refresh_task(session,row.publish_task_id or row.ozon_task_id)
         return task

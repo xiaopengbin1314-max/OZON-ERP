@@ -60,6 +60,29 @@ def get_shared_profile_dir(login_email: str = "") -> str:
     return str(profile.resolve())
 
 
+def _cookie_matches_shop(cookie_header: str, client_id: Any) -> bool:
+    """判断 Cookie 是否确实属于该 Client ID 的店铺。
+
+    共享账号下所有店铺共用一个浏览器，切店未生效时写回的 CK 会带着上一家
+    公司的 ``sc_company_id``。租借/保活前用它把这类脏记录挡在健康池之外。
+
+    取不到 ``sc_company_id`` 时返回 True：老数据可能没有这个字段，
+    此时无法证明归属，按既有行为放行（不因缺字段而误判全部店铺不可用）。
+    """
+    expected = str(client_id or "").strip()
+    if not expected or not cookie_header:
+        return False
+    company_id = ""
+    for part in cookie_header.split(";"):
+        name, separator, value = part.strip().partition("=")
+        if separator and name.strip() == "sc_company_id":
+            company_id = value.strip()
+            break
+    if not company_id:
+        return True
+    return company_id == expected
+
+
 def cookie_header_to_playwright_cookies(cookie_header: str, client_id: str) -> list[dict[str, Any]]:
     """Convert a pasted seller Cookie header to Playwright cookie records."""
     cookies: list[dict[str, Any]] = []
@@ -1700,8 +1723,16 @@ class OzonShopSessionKeeper:
         ).order_by(OzonSellerShop.id.asc())
         shops = session.scalars(stmt).all()
 
-        # 过滤出实质包含有效 access token 的记录
-        healthy = [s for s in shops if s.cookie_header and "__Secure-access-token=" in s.cookie_header]
+        # 过滤出实质包含有效 access token、且归属与本站一致的记录。
+        # 共享账号下若某次切店没真正生效，写回的 CK 可能带着别家公司的
+        # sc_company_id；只校验「有没有 token」会把这类脏记录租出去，采集器
+        # 随后就会拿着 A 店标识配 B 店令牌请求，表现为难解释的 401/串号。
+        healthy = [
+            s for s in shops
+            if s.cookie_header
+            and "__Secure-access-token=" in s.cookie_header
+            and _cookie_matches_shop(s.cookie_header, s.client_id)
+        ]
         if not healthy:
             # 检查是否有正在续约中的店铺
             renewing = session.scalars(

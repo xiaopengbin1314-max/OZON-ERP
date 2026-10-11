@@ -71,6 +71,61 @@ def test_seller_shop_crud_and_stats(api_client, db_session):
     assert api_client.get(f"/api/v1/ozon/ck/shops/{shop_id}").status_code == 404
 
 
+def test_cookie_matches_shop_helper():
+    """归属判定：一致放行、不一致拒绝、缺字段按老数据放行。"""
+    from erp.modules.store.keeper import _cookie_matches_shop
+
+    assert _cookie_matches_shop("__Secure-access-token=t; sc_company_id=9001", "9001") is True
+    assert _cookie_matches_shop("__Secure-access-token=t; sc_company_id=9002", "9001") is False
+    # 老数据没有 sc_company_id：无法证明归属，不因此判死
+    assert _cookie_matches_shop("__Secure-access-token=t", "9001") is True
+    # 空参数一律不放行
+    assert _cookie_matches_shop("", "9001") is False
+    assert _cookie_matches_shop("__Secure-access-token=t; sc_company_id=9001", "") is False
+    # 前后空格与结尾无分号等书写差异不应误判
+    assert _cookie_matches_shop(" sc_company_id = 9001 ; a=b", "9001") is True
+
+
+def test_lease_refuses_token_belonging_to_another_company(api_client, db_session):
+    """租借出去的 Cookie 必须属于被租借的那家店。
+
+    共享账号下所有店铺共用一个浏览器，一旦切店没真正生效，写回的 CK 可能
+    带着别家公司的 sc_company_id。若租借只看「有没有 token」而不校验归属，
+    采集器就会拿着 A 店的标识配 B 店的令牌去请求，表现为难以解释的 401/串号。
+    这类脏记录必须被排除在健康池之外。
+    """
+    now = datetime.now()
+    dirty = OzonSellerShop(
+        shop_name="Crossed-Shop",
+        client_id="881001",
+        # token 存在，但 sc_company_id 属于另一家公司
+        cookie_header="__Secure-access-token=stolen; sc_company_id=881999",
+        profile_dir="/tmp/shop_881001",
+        ck_status="active",
+        last_keepalive_at=now,
+        next_renew_at=now + timedelta(minutes=75),
+    )
+    clean = OzonSellerShop(
+        shop_name="Clean-Shop",
+        client_id="881002",
+        cookie_header="__Secure-access-token=good; sc_company_id=881002",
+        profile_dir="/tmp/shop_881002",
+        ck_status="active",
+        last_keepalive_at=now,
+        next_renew_at=now + timedelta(minutes=75),
+    )
+    db_session.add_all([dirty, clean])
+    db_session.commit()
+
+    # 无论用哪种调度策略，都不能租出归属不符的那条
+    for mode in ("first", "rotate", "random"):
+        lease = api_client.get("/api/v1/ozon/ck/lease", params={"mode": mode}).json()
+        assert lease["code"] == 200, lease
+        assert lease["data"]["clientId"] == "881002", \
+            f"mode={mode} 租出了归属不符的店铺：{lease['data']['clientId']}"
+        assert "sc_company_id=881002" in lease["data"]["cookie"]
+
+
 def test_token_lease_and_report_fail(api_client, db_session):
     # 清理或添加已知店铺
     now = datetime.now()

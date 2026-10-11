@@ -20,13 +20,20 @@ from erp.capabilities.contracts import (  # noqa: E402
 from erp.capabilities.registry import (  # noqa: E402
     capability_catalog,
     capability_summary,
+    get_capabilities,
     get_capability,
     probe_capability,
     register_capability,
     reset_registry,
 )
 
-EXPECTED_KEYS = ("copy_generation", "image_generation", "sellersprite")
+EXPECTED_KEYS = (
+    "copy_generation",
+    "image_generation",
+    "ozon_payload_preflight",
+    "pricing_calculate",
+    "sellersprite",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -246,3 +253,68 @@ def test_engine_metrics_drop_unverifiable_numbers():
     )
     assert "daemonReliability" not in cleaned["metrics"]
     assert cleaned["metrics"]["mode"] == "异步守护"
+
+
+# ---------------------------------------------------------------------------
+# 规划点名要求覆盖的能力（Phase 1：pricing_calculate / ozon_payload_preflight）
+# ---------------------------------------------------------------------------
+
+
+def test_plan_required_capabilities_are_registered():
+    """规划第 Phase 1 节点名要求的核心能力必须在册，未接入的不得假装实现。"""
+    keys = {port.descriptor.key for port in get_capabilities()}
+    for required in ("pricing_calculate", "ozon_payload_preflight"):
+        assert required in keys, f"规划要求覆盖的能力 {required} 未注册"
+
+
+def test_pricing_capability_probe_reflects_database_outage(monkeypatch):
+    """数据库断开时定价能力必须降级，而不是仍然显示就绪。"""
+    from erp.core import database as core_database
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("模拟数据库断开")
+
+    monkeypatch.setattr(core_database, "ping", _boom)
+    health = get_capability("pricing_calculate").probe()
+    assert health.state == "unavailable"
+    assert "模拟数据库断开" in health.detail
+
+
+def test_payload_preflight_probe_reflects_empty_category_library(monkeypatch):
+    """类目库为空时预检必须标 degraded 并说明会跳过校验。"""
+    from erp.modules.category import service as category_service
+
+    monkeypatch.setattr(category_service, "category_count", lambda session: 0)
+    health = get_capability("ozon_payload_preflight").probe()
+    assert health.state == "degraded"
+    assert "类目库为空" in health.detail
+
+
+def test_payload_preflight_probe_ready_when_categories_exist(monkeypatch):
+    from erp.modules.category import service as category_service
+
+    monkeypatch.setattr(category_service, "category_count", lambda session: 1234)
+    health = get_capability("ozon_payload_preflight").probe()
+    assert health.state == "ready"
+    assert "1234" in health.detail
+
+
+def test_pricing_calculate_delegates_to_module_service(db_session):
+    """能力调用必须复用业务实现，而不是另写一套公式。"""
+    port = get_capability("pricing_calculate")
+    result = port.calculate_price(db_session, cost_cny=100.0, weight_g=500.0)
+    assert isinstance(result, dict)
+    assert result, "定价能力应返回真实计算结果"
+
+    from erp.modules.pricing import service as pricing_service
+
+    expected = pricing_service.calculate_price(db_session, cost_cny=100.0, weight_g=500.0)
+    assert result == expected, "能力层不得复制定价逻辑，必须与业务实现一致"
+
+
+def test_payload_preflight_rejects_missing_category_ids():
+    """缺类目 ID 时预检必须给出确定错误，而不是放行。"""
+    port = get_capability("ozon_payload_preflight")
+    verdict = port.preflight({"typeId": 1}, [])
+    assert verdict["valid"] is False
+    assert any("descriptionCategoryId" in e for e in verdict["errors"])

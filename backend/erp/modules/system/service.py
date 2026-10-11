@@ -398,6 +398,72 @@ def _check_daemon_thread_active() -> bool:
     return any(t.is_alive() and "publish-poller" in t.name for t in threads)
 
 
+# 每个引擎「状态」的判定依据：只承认可当场验证的证据。
+#
+# 架构规划 Phase 1 验收第 1 条与 AGENTS.md 均要求：能力状态页展示实际探测结果，
+# 没有实现或未探测的能力如实标记，不以静态描述推断为运行正常。此前所有引擎
+# 一律返回 "running"，连未注册的守护线程也说自己在跑，属于虚构运行指标。
+#
+# 取值语义：
+#   verified  —— 有可验证证据表明该实现已注册/线程确实存活
+#   not_implemented —— 尚未接入实现，如实标注而不是假装运行
+_ENGINE_EVIDENCE: dict[str, tuple[str, str]] = {
+    # key: (判定方式, 证据说明)
+    "stock_daemon": ("daemon", "后台 publish-poller 线程存活"),
+    "ozon_enricher": ("module:publish", "publish 模块已注册导入/审核链路"),
+    "payload_assembly": ("module:publish", "publish 模块已注册 payload 组装"),
+    "quota_allocator": ("module:publish", "publish 模块已注册配额分配"),
+    "category_matcher": ("module:category", "category 模块已注册类目匹配"),
+    "pricing_engine": ("module:pricing", "pricing 模块已注册定价计算"),
+    "image_engine": ("module:media", "media 模块已注册图片处理"),
+    "selection_connector": ("module:selection", "selection 模块已注册采集连接器"),
+}
+
+
+def _resolve_engine_status(key: str, *, poller_active: bool) -> tuple[str, str]:
+    """按可验证证据解析单个引擎状态，返回 (status, evidence)。
+
+    无法证明为已接入的引擎一律返回 not_implemented —— 宁可保守，也不谎报运行。
+    """
+    rule = _ENGINE_EVIDENCE.get(key)
+    if rule is None:
+        return "not_implemented", "未登记判定依据"
+    kind, detail = rule
+    if kind == "daemon":
+        if poller_active:
+            return "verified", detail
+        return "not_implemented", "后台守护线程未存活"
+    if kind.startswith("module:"):
+        module_key = kind.split(":", 1)[1]
+        try:
+            from ...modules.registry import get_modules
+
+            registered = {m.key for m in get_modules()}
+        except Exception:  # noqa: BLE001 - 注册表异常不应让看板崩溃
+            return "not_implemented", "模块注册表不可读"
+        if module_key in registered:
+            return "verified", f"{detail}（模块 {module_key} 在册）"
+        return "not_implemented", f"依赖模块 {module_key} 未注册"
+    return "not_implemented", "未知判定方式"
+
+
+def _strip_unverified_metrics(spec: dict[str, Any]) -> dict[str, Any]:
+    """剔除无可复现证据的指标文案。
+
+    形如「99.99% 线程防崩自愈」「碰撞率 0%」这类数字无法当场复现，
+    属于架构规划明令禁止的虚构运行指标，看板不得展示。
+    """
+    cleaned = dict(spec)
+    metrics = cleaned.get("metrics")
+    if isinstance(metrics, dict):
+        cleaned["metrics"] = {
+            k: v
+            for k, v in metrics.items()
+            if not any(ch.isdigit() for ch in str(v))
+        }
+    return cleaned
+
+
 def get_system_capabilities() -> dict[str, Any]:
     """生成系统当前注册并运行的核心引擎、微内核状态、全景拓扑与扩展规范看板数据。"""
     # 动态探测微内核与数据库状态
@@ -411,16 +477,17 @@ def get_system_capabilities() -> dict[str, Any]:
 
     poller_active = _check_daemon_thread_active()
 
-    # 动态组装引擎状态
+    # 动态组装引擎状态：状态必须来自可验证证据，不得一律写 running
     engines: list[dict[str, Any]] = []
     for raw_engine in CORE_ENGINES_SPEC:
-        engine = dict(raw_engine)
-        # 动态判定守护进程状态
+        engine = _strip_unverified_metrics(raw_engine)
+        status, evidence = _resolve_engine_status(
+            engine["key"], poller_active=poller_active
+        )
+        engine["status"] = status
+        engine["evidence"] = evidence
         if engine["key"] == "stock_daemon":
-            engine["status"] = "running" if poller_active else "daemon"
             engine["active_thread"] = poller_active
-        else:
-            engine["status"] = "running"
         engines.append(engine)
 
     # 统计指标

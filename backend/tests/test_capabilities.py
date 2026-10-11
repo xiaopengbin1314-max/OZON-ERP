@@ -181,3 +181,68 @@ def test_v1_capabilities_probe_false_skips_health_probe(monkeypatch):
     assert payload["capabilities"], "仍需返回静态能力元数据"
     for cap in payload["capabilities"]:
         assert "health" not in cap
+
+
+# ---------------------------------------------------------------------------
+# 引擎状态必须可验证（架构规划 Phase 1 验收第 1 条 / AGENTS.md）
+# ---------------------------------------------------------------------------
+
+
+def test_engine_status_is_evidence_based_not_hardcoded_running():
+    """引擎状态不得一律 running；未接入的必须如实标 not_implemented。"""
+    from erp.modules.system.service import get_system_capabilities
+
+    payload = get_system_capabilities()
+    engines = payload["engines"]
+    assert engines
+    allowed = {"verified", "not_implemented"}
+    for engine in engines:
+        assert engine["status"] in allowed, (
+            f"{engine['key']} 状态 {engine['status']!r} 不是可验证取值，"
+            "禁止以静态描述推断为运行正常"
+        )
+        assert engine.get("evidence"), f"{engine['key']} 必须给出判定依据"
+
+
+def test_unregistered_dependency_reports_not_implemented(monkeypatch):
+    """依赖模块不在册时，引擎必须降级为 not_implemented 而非谎报运行。"""
+    from erp.modules.system import service as system_service
+
+    monkeypatch.setattr(
+        system_service,
+        "_ENGINE_EVIDENCE",
+        {"ozon_enricher": ("module:no_such_module", "测试用")},
+    )
+    status, evidence = system_service._resolve_engine_status(
+        "ozon_enricher", poller_active=False
+    )
+    assert status == "not_implemented"
+    assert "no_such_module" in evidence
+
+
+def test_stock_daemon_follows_real_thread_state(monkeypatch):
+    """守护线程状态必须跟随真实线程，不能恒为运行中。"""
+    from erp.modules.system import service as system_service
+
+    monkeypatch.setattr(system_service, "_check_daemon_thread_active", lambda: False)
+    payload = system_service.get_system_capabilities()
+    daemon = next(e for e in payload["engines"] if e["key"] == "stock_daemon")
+    assert daemon["status"] == "not_implemented"
+    assert daemon["active_thread"] is False
+
+    monkeypatch.setattr(system_service, "_check_daemon_thread_active", lambda: True)
+    payload = system_service.get_system_capabilities()
+    daemon = next(e for e in payload["engines"] if e["key"] == "stock_daemon")
+    assert daemon["status"] == "verified"
+    assert daemon["active_thread"] is True
+
+
+def test_engine_metrics_drop_unverifiable_numbers():
+    """「99.99% 自愈」这类不可复现指标不得出现在看板上。"""
+    from erp.modules.system.service import _strip_unverified_metrics
+
+    cleaned = _strip_unverified_metrics(
+        {"key": "x", "metrics": {"daemonReliability": "99.99% 线程防崩自愈", "mode": "异步守护"}}
+    )
+    assert "daemonReliability" not in cleaned["metrics"]
+    assert cleaned["metrics"]["mode"] == "异步守护"

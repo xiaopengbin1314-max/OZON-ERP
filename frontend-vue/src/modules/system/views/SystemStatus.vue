@@ -12,6 +12,7 @@ import {
   Cpu,
   Database,
   FileCode,
+  Info,
   Layers,
   RefreshCw,
   Server,
@@ -51,7 +52,10 @@ interface CoreEngine {
   key: string
   name: string
   category: string
-  status: 'running' | 'ready' | 'daemon'
+  /** 状态来自后端可验证证据，不是静态文案 */
+  status: 'verified' | 'not_implemented' | 'running' | 'ready' | 'daemon'
+  /** 状态判定依据，展示给用户以便自查 */
+  evidence?: string
   description: string
   triggerChannels: string[]
   inputOutputSummary: EngineInputOutput
@@ -197,6 +201,29 @@ const filteredEngines = computed(() => {
 // 切换引擎折叠展开
 function toggleEngineExpand(key: string) {
   expandedEngines.value[key] = !expandedEngines.value[key]
+}
+
+/**
+ * 引擎状态文案。
+ *
+ * 后端只返回有证据支撑的状态（verified / not_implemented），
+ * 保留 running/ready/daemon 仅为兼容旧数据。未实现的引擎如实显示，
+ * 不再一律显示「运行中」——那正是架构规划要求消除的虚构运行指标。
+ */
+function engineStatusLabel(status: string): string {
+  switch (status) {
+    case 'verified':
+      return '已验证'
+    case 'not_implemented':
+      return '未实现'
+    case 'daemon':
+      return '常驻守护中'
+    case 'running':
+    case 'ready':
+      return '就绪'
+    default:
+      return '状态未知'
+  }
 }
 
 // 展开全部 / 折叠全部
@@ -569,9 +596,13 @@ onMounted(() => {
               <span class="engine-category-tag">{{ engine.category }}</span>
             </div>
             <div class="engine-meta-right">
-              <span class="engine-status-tag" :class="`status-${engine.status}`">
+              <span
+                class="engine-status-tag"
+                :class="`status-${engine.status}`"
+                :title="engine.evidence || ''"
+              >
                 <span class="status-pulse-dot"></span>
-                {{ engine.status === 'daemon' ? '常驻守护中' : engine.status === 'running' ? '运行中' : '就绪' }}
+                {{ engineStatusLabel(engine.status) }}
               </span>
             </div>
           </div>
@@ -581,6 +612,11 @@ onMounted(() => {
             <div class="engine-name">{{ engine.name }}</div>
           </div>
           <p class="engine-desc">{{ engine.description }}</p>
+
+          <!-- 状态判定依据：让用户能自查，而不是只能相信一个颜色 -->
+          <p v-if="engine.evidence" class="engine-evidence">
+            <Info :size="11" /> 判定依据：{{ engine.evidence }}
+          </p>
 
           <!-- 核心特性标签条 -->
           <div class="engine-features-wrap">
@@ -1401,6 +1437,25 @@ onMounted(() => {
   box-shadow: 0 0 6px #10b981;
 }
 
+/* 有可验证证据：绿色实心表示已确认 */
+.status-verified {
+  background: rgba(16, 185, 129, 0.1);
+  color: #059669;
+}
+.status-verified .status-pulse-dot {
+  background: #10b981;
+  box-shadow: 0 0 6px #10b981;
+}
+
+/* 未实现：灰色且不发光，明确区别于「运行中」 */
+.status-not_implemented {
+  background: rgba(148, 163, 184, 0.16);
+  color: #64748b;
+}
+.status-not_implemented .status-pulse-dot {
+  background: #94a3b8;
+}
+
 .status-daemon {
   background: rgba(6, 182, 212, 0.1);
   color: #0891b2;
@@ -1435,6 +1490,17 @@ onMounted(() => {
   color: var(--text-secondary);
   line-height: 1.5;
   margin: 0;
+}
+
+/* 状态判定依据：低调但可读，让「已验证」这个结论可被用户核对 */
+.engine-evidence {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-tertiary, #94a3b8);
+  line-height: 1.4;
+  margin: 6px 0 0;
 }
 
 .engine-features-wrap {

@@ -43,7 +43,10 @@ def test_system_capabilities_endpoint():
         assert engine["key"] in EXPECTED_ENGINES
         assert engine["name"]
         assert engine["category"]
-        assert engine["status"] in {"running", "ready", "daemon"}
+        # 状态必须来自可验证证据（架构规划 Phase 1 验收第 1 条）：
+        # 不允许再出现「一律 running」或静态推断的运行中。
+        assert engine["status"] in {"verified", "not_implemented"}
+        assert engine.get("evidence"), f"{engine['key']} 缺少状态判定依据"
         assert engine["description"]
         assert isinstance(engine["triggerChannels"], list)
         assert len(engine["triggerChannels"]) >= 1

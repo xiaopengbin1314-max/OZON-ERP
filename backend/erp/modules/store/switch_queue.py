@@ -296,6 +296,28 @@ class SharedSwitchQueue:
             "browserClosed": closed,
         }
 
+    def _resolve_live_session(self, anchor_shop_id: int) -> int:
+        """Find the session that actually owns a running shared browser.
+
+        The queue is anchored on the shop the user opened the browser from, but
+        ``switch_shared_identity_shop`` routes commands to whichever session owns
+        the matching shared profile — which can be a *different* shop id when the
+        account was opened from another row.  Polling the anchor id directly then
+        reads an empty state and wrongly reports "browser closed", failing the
+        whole batch while the browser is fine.
+        """
+        keeper = keeper_module.keeper
+        direct = keeper.identity_browser_status(anchor_shop_id)
+        if direct.get("running"):
+            return anchor_shop_id
+        try:
+            for shop_id, state in list(keeper._identity_sessions.items()):
+                if state.get("running") and state.get("shared"):
+                    return int(shop_id)
+        except Exception:  # noqa: BLE001 - 内部状态不可用时退回锚定店铺
+            pass
+        return anchor_shop_id
+
     def _switch_one(
         self, anchor_shop_id: int, shop_id: int, client_id: str, sync_cookies: bool
     ) -> dict[str, Any]:
@@ -306,18 +328,19 @@ class SharedSwitchQueue:
         except ValueError as exc:
             return {"ok": False, "message": str(exc)}
 
+        session_id = self._resolve_live_session(anchor_shop_id)
         deadline = time.monotonic() + SHOP_SWITCH_TIMEOUT_SEC
         while time.monotonic() < deadline:
             with self._lock:
                 stopped = bool(self._state.get("stopped"))
             if stopped:
                 return {"ok": False, "message": "用户已停止队列"}
-            status = keeper.identity_browser_status(anchor_shop_id)
+            status = keeper.identity_browser_status(session_id)
             verified = str(status.get("verifiedClientId") or "")
             if verified == str(client_id):
                 synced = False
                 if sync_cookies:
-                    synced = keeper.sync_shared_identity_cookies(anchor_shop_id)
+                    synced = keeper.sync_shared_identity_cookies(session_id)
                 return {
                     "ok": True,
                     "message": (
@@ -331,7 +354,10 @@ class SharedSwitchQueue:
             if error and str(status.get("currentClientId") or "") == str(client_id):
                 return {"ok": False, "message": error}
             if not status.get("running"):
-                return {"ok": False, "message": "共享浏览器已关闭，无法继续切店"}
+                # 会话可能在本店处理期间被换掉，重新解析一次再判定
+                session_id = self._resolve_live_session(anchor_shop_id)
+                if not keeper.identity_browser_status(session_id).get("running"):
+                    return {"ok": False, "message": "共享浏览器已关闭，无法继续切店"}
             time.sleep(1.0)
         return {"ok": False, "message": f"等待店铺 {client_id} 校验超时"}
 

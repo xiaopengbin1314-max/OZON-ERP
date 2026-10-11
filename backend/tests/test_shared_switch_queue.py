@@ -501,6 +501,65 @@ def test_close_shared_browser_requires_running_session():
 
 
 # ---------------------------------------------------------------------------
+# 队列锚定店铺 ≠ 实际持有会话的店铺
+# ---------------------------------------------------------------------------
+
+
+def test_switch_one_polls_the_session_that_actually_owns_the_browser(monkeypatch):
+    """批量队列从非锚定店铺发起时，必须轮询真正持有浏览器的那个会话。
+
+    ``switch_shared_identity_shop`` 会把命令投递到 shared_profile_dir 匹配的
+    实际会话；若队列仍旧只看 anchor_shop_id，就会读到空状态并误判
+    「共享浏览器已关闭」，导致整批全部失败而浏览器其实好着。
+    """
+    k = OzonShopSessionKeeper()
+    anchor_id, actual_session_id, target_id = 9101, 9102, 9103
+    try:
+        with k._identity_lock:
+            # 只有 9102 真正在跑（它才是持有共享 profile 的会话）
+            k._identity_sessions[actual_session_id] = {
+                "running": True,
+                "shared": True,
+                "shared_profile_dir": "/profiles/shared_abc",
+                "active_shop_id": actual_session_id,
+                "active_client_id": "800001",
+                "verified_client_id": "800002",
+                "seller_api_status": 200,
+            }
+        monkeypatch.setattr(keeper_module, "keeper", k)
+        # 绕过 DB：切店命令直接成功，模拟命令已投递到 9102
+        monkeypatch.setattr(
+            k, "switch_shared_identity_shop",
+            lambda anchor, target, session=None: {"ok": True},
+        )
+        monkeypatch.setattr(k, "sync_shared_identity_cookies", lambda sid: True)
+
+        queue = SharedSwitchQueue()
+        outcome = queue._switch_one(anchor_id, target_id, "800002", sync_cookies=True)
+
+        assert outcome["ok"] is True, outcome
+        assert "已关闭" not in outcome["message"]
+        assert outcome["cookieSynced"] is True
+        assert outcome["sellerApiStatus"] == 200
+    finally:
+        with k._identity_lock:
+            k._identity_sessions.pop(actual_session_id, None)
+
+
+def test_switch_one_falls_back_to_anchor_when_session_unknown(monkeypatch):
+    """没有任何会话在跑时，仍应如实报「共享浏览器已关闭」。"""
+    k = OzonShopSessionKeeper()
+    monkeypatch.setattr(keeper_module, "keeper", k)
+    monkeypatch.setattr(
+        k, "switch_shared_identity_shop", lambda anchor, target, session=None: {"ok": True}
+    )
+    queue = SharedSwitchQueue()
+    outcome = queue._switch_one(9101, 9103, "800002", sync_cookies=False)
+    assert outcome["ok"] is False
+    assert "共享浏览器未打开" in outcome["message"] or "已关闭" in outcome["message"]
+
+
+# ---------------------------------------------------------------------------
 # 真实切换机制采样（离线可测的部分）
 # ---------------------------------------------------------------------------
 

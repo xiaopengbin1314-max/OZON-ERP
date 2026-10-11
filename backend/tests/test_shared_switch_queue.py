@@ -546,6 +546,45 @@ def test_switch_one_polls_the_session_that_actually_owns_the_browser(monkeypatch
             k._identity_sessions.pop(actual_session_id, None)
 
 
+def test_resolve_live_session_does_not_cross_wire_two_accounts(db_session, monkeypatch):
+    """同时开着两个账号的浏览器时，必须按 profile 选中锚定店铺所属账号的会话。"""
+    acct_a = _make_shop(db_session, "AcctA", "781001", "a@example.com")
+    acct_b = _make_shop(db_session, "AcctB", "781002", "b@example.com")
+    dir_a = get_shared_profile_dir("a@example.com")
+    dir_b = get_shared_profile_dir("b@example.com")
+    assert dir_a != dir_b
+
+    k = OzonShopSessionKeeper()
+    try:
+        with k._identity_lock:
+            k._identity_sessions[acct_a.id] = {
+                "running": True, "shared": True, "shared_profile_dir": dir_a,
+            }
+            k._identity_sessions[acct_b.id] = {
+                "running": True, "shared": True, "shared_profile_dir": dir_b,
+            }
+        monkeypatch.setattr(keeper_module, "keeper", k)
+
+        queue = SharedSwitchQueue()
+        # 锚定在 A 店（没有自己的会话），应命中 A 账号的会话而不是先遍历到的任意一个
+        assert queue._resolve_live_session(acct_a.id) == acct_a.id
+        # 用一个不存在会话的店铺做锚，验证按 profile 命中 B
+        assert queue._resolve_live_session(acct_b.id) == acct_b.id
+    finally:
+        with k._identity_lock:
+            k._identity_sessions.pop(acct_a.id, None)
+            k._identity_sessions.pop(acct_b.id, None)
+
+
+def test_resolve_live_session_returns_anchor_when_nothing_running(db_session, monkeypatch):
+    """没有任何会话在跑时返回锚定店铺，让调用方如实报「已关闭」。"""
+    shop = _make_shop(db_session, "NoSess", "782001", "none@example.com")
+    k = OzonShopSessionKeeper()
+    monkeypatch.setattr(keeper_module, "keeper", k)
+    queue = SharedSwitchQueue()
+    assert queue._resolve_live_session(shop.id) == shop.id
+
+
 def test_switch_one_falls_back_to_anchor_when_session_unknown(monkeypatch):
     """没有任何会话在跑时，仍应如实报「共享浏览器已关闭」。"""
     k = OzonShopSessionKeeper()

@@ -305,18 +305,43 @@ class SharedSwitchQueue:
         account was opened from another row.  Polling the anchor id directly then
         reads an empty state and wrongly reports "browser closed", failing the
         whole batch while the browser is fine.
+
+        Selection mirrors the keeper's own routing rule: match the anchor shop's
+        shared profile first, so two different accounts with browsers open at the
+        same time never get cross-wired.
         """
         keeper = keeper_module.keeper
         direct = keeper.identity_browser_status(anchor_shop_id)
         if direct.get("running"):
             return anchor_shop_id
+
+        # 用锚定店铺的登录邮箱算出目标 profile，与 keeper 的路由判据保持一致
         try:
-            for shop_id, state in list(keeper._identity_sessions.items()):
-                if state.get("running") and state.get("shared"):
-                    return int(shop_id)
-        except Exception:  # noqa: BLE001 - 内部状态不可用时退回锚定店铺
-            pass
-        return anchor_shop_id
+            from .keeper import get_shared_profile_dir
+
+            with session_scope() as session:
+                anchor = session.get(OzonSellerShop, int(anchor_shop_id))
+                wanted = (
+                    get_shared_profile_dir(anchor.login_email or "") if anchor else ""
+                )
+        except Exception:  # noqa: BLE001 - 查库失败时退化为「任意运行中的共享会话」
+            wanted = ""
+
+        try:
+            candidates = [
+                (int(shop_id), state)
+                for shop_id, state in list(keeper._identity_sessions.items())
+                if state.get("running") and state.get("shared")
+            ]
+        except Exception:  # noqa: BLE001
+            return anchor_shop_id
+
+        if wanted:
+            for shop_id, state in candidates:
+                if str(state.get("shared_profile_dir") or "") == wanted:
+                    return shop_id
+        # 没有 profile 线索时只能取任意一个运行中的共享会话
+        return candidates[0][0] if candidates else anchor_shop_id
 
     def _switch_one(
         self, anchor_shop_id: int, shop_id: int, client_id: str, sync_cookies: bool

@@ -180,6 +180,135 @@ def test_token_lease_and_report_fail(api_client, db_session):
     assert fail2["data"]["consecutiveFails"] == 2
 
 
+def test_lease_never_hands_out_hard_expired_tokens(api_client, db_session):
+    """超过 120 分钟未保活的 CK 已失效，不得再当「健康店铺」租出去。
+
+    实测背景（2026-10-11）：本机 9 家 ck_status=active 的店铺里，除 AI-1 外
+    全部已 4 天没保活；租借接口照样把它们发出去，并且把 expiresInSec 报成 60
+    （因为 max(60, ...) 把负数夹住了），调用方读到的语义是「还能用 1 分钟」，
+    实际是「4 天前就失效了」。
+    """
+    now = datetime.now()
+    db_session.add(OzonSellerShop(
+        shop_name="Stale-Shop",
+        client_id="890001",
+        # token 陈旧，但结构和归属都完全正常 —— 只有时间能暴露问题
+        cookie_header="__Secure-access-token=stale_token; sc_company_id=890001",
+        profile_dir="/tmp/shop_890001",
+        ck_status="active",
+        last_keepalive_at=now - timedelta(hours=96),
+    ))
+    db_session.commit()
+
+    res = api_client.get("/api/v1/ozon/ck/lease", params={"mode": "first"}).json()
+    # 池里只有这一家且它已硬过期 => 必须明确拒绝，而不是发一个死 token
+    assert "890001" not in json.dumps(res, ensure_ascii=False), (
+        "已硬过期的店铺不得被租出：" + json.dumps(res, ensure_ascii=False)[:200]
+    )
+
+
+def test_lease_prefers_fresh_shop_over_stale_one(api_client, db_session):
+    """池中同时有新鲜与陈旧店铺时，只能租新鲜的那家。"""
+    now = datetime.now()
+    db_session.add_all([
+        OzonSellerShop(
+            shop_name="Stale-Shop-2",
+            client_id="890101",
+            cookie_header="__Secure-access-token=stale; sc_company_id=890101",
+            profile_dir="/tmp/shop_890101",
+            ck_status="active",
+            last_keepalive_at=now - timedelta(hours=50),
+        ),
+        OzonSellerShop(
+            shop_name="Fresh-Shop",
+            client_id="890102",
+            cookie_header="__Secure-access-token=fresh; sc_company_id=890102",
+            profile_dir="/tmp/shop_890102",
+            ck_status="active",
+            last_keepalive_at=now - timedelta(minutes=10),
+        ),
+    ])
+    db_session.commit()
+
+    res = api_client.get("/api/v1/ozon/ck/lease", params={"mode": "first"}).json()
+    assert res["code"] == 200, res
+    assert res["data"]["clientId"] == "890102", "必须优先租新鲜店铺"
+    # 剩余应接近 120 - 10 = 110 分钟，而不是被夹成 60 秒
+    assert res["data"]["expiresInSec"] > 6000
+    assert res["data"]["expiresInSec"] <= 7200
+
+
+def test_lease_reports_truthful_remaining_seconds(api_client, db_session):
+    """窗口内 expiresInSec 必须如实反映剩余时间（不虚高）。
+
+    注意：120 分钟**以内**时新旧算法结果相同，所以本用例只保证「如实」，
+    真正区分夹下限缺陷的是 token_age_seconds / 硬过期过滤那组用例。
+    """
+    now = datetime.now()
+    db_session.add(OzonSellerShop(
+        shop_name="Almost-Due-Shop",
+        client_id="890201",
+        cookie_header="__Secure-access-token=tok; sc_company_id=890201",
+        profile_dir="/tmp/shop_890201",
+        ck_status="active",
+        # 距硬过期仅剩约 5 分钟
+        last_keepalive_at=now - timedelta(minutes=115),
+    ))
+    db_session.commit()
+
+    res = api_client.get("/api/v1/ozon/ck/lease", params={"mode": "first"}).json()
+    assert res["code"] == 200, res
+    assert 200 <= res["data"]["expiresInSec"] <= 400, res["data"]["expiresInSec"]
+
+
+def test_token_age_seconds_treats_never_kept_alive_as_expired():
+    """从未保活的店铺必须按「已过期」对待，而不是当成年新鲜 token。
+
+    回归防护：旧实现直接读 last_keepalive_at 并对缺失情况走 else 分支给出
+    一个乐观的 4500 秒；token_age_seconds 对缺失返回 inf，使其在健康池
+    过滤中被正确剔除。
+    """
+    from erp.modules.store.keeper import token_age_seconds
+
+    class NeverKeptAlive:
+        last_keepalive_at = None
+
+    assert token_age_seconds(NeverKeptAlive()) == float("inf")
+
+    class JustKeptAlive:
+        last_keepalive_at = datetime.now()
+
+    assert token_age_seconds(JustKeptAlive()) < 5
+
+
+def test_lease_refuses_when_all_shops_are_hard_expired(api_client, db_session):
+    """池内全部硬过期时必须明确报错，而不是随便发一个死 token。
+
+    这是旧行为的核心缺陷：9 家 4 天没保活的店铺都会被当成健康店铺发出，
+    且 expiresInSec 报 60（负数被夹住），调用方以为还能用。
+    """
+    now = datetime.now()
+    db_session.add_all([
+        OzonSellerShop(
+            shop_name=f"Dead-Shop-{i}",
+            client_id=f"8911{i:02d}",
+            cookie_header=f"__Secure-access-token=dead{i}; sc_company_id=8911{i:02d}",
+            profile_dir=f"/tmp/shop_8911{i:02d}",
+            ck_status="active",
+            last_keepalive_at=now - timedelta(days=4),
+        )
+        for i in range(3)
+    ])
+    db_session.commit()
+
+    res = api_client.get("/api/v1/ozon/ck/lease", params={"mode": "first"}).json()
+    body = json.dumps(res, ensure_ascii=False)
+    assert "891100" not in body and "891101" not in body, (
+        "硬过期店铺不得被租出：" + body[:200]
+    )
+    assert "保活" in body or "失效" in body, "应给出可操作的提示：" + body[:200]
+
+
 def test_import_from_stores(api_client, db_session):
     store = Store(
         store_id="shop_test_sync",

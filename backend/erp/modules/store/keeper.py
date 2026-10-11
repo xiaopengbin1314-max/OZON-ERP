@@ -46,6 +46,30 @@ def get_default_profile_dir(client_id: str) -> str:
     return str(shop_dir.resolve())
 
 
+# Ozon access token 的保活节律：超过该时长未保活即视为硬过期。
+# 与 next_renew_at（保活后 +75 分钟）区分开：75 分钟是「该续约了」，
+# 120 分钟是「已经失效了，别再用」。
+_TOKEN_HARD_TTL_SEC = 7200
+
+
+def token_age_seconds(shop: Any, now: datetime | None = None) -> float:
+    """距离上次成功保活过去了多少秒；从未保活时返回 ``inf``。
+
+    返回 ``inf`` 而不是 0：从未保活的 CK 没有任何证据表明可用，
+    在健康池里必须按「已过期」对待，否则会被当成年新鲜出炉的 token 租出去。
+    """
+    last = getattr(shop, "last_keepalive_at", None)
+    if not last:
+        return float("inf")
+    reference = now or datetime.now()
+    return max(0.0, (reference - last).total_seconds())
+
+
+def _token_age_seconds(shop: Any) -> float:
+    """兼容旧名字（内部使用）。"""
+    return token_age_seconds(shop)
+
+
 def get_shared_profile_dir(login_email: str = "") -> str:
     """Return one stable browser profile for an Ozon login account.
 
@@ -1788,6 +1812,17 @@ class OzonShopSessionKeeper:
             and "__Secure-access-token=" in s.cookie_header
             and _cookie_matches_shop(s.cookie_header, s.client_id)
         ]
+        stale = [s for s in healthy if _token_age_seconds(s) >= _TOKEN_HARD_TTL_SEC]
+        # 硬过期（超过 120 分钟没保活）的店铺不该被当成「健康」租出去：它的
+        # access token 早已失效，租给采集器只会换来一串 401。
+        fresh = [s for s in healthy if s not in stale]
+        if fresh:
+            healthy = fresh
+        elif stale:
+            raise ValueError(
+                "健康池内所有店铺的 CK 均已超过 120 分钟未保活（实际已失效），"
+                "请先到「卖家CK保活池」重新登录或触发保活，再重试租借"
+            )
         if not healthy:
             # 检查是否有正在续约中的店铺
             renewing = session.scalars(
@@ -1808,12 +1843,19 @@ class OzonShopSessionKeeper:
                 selected_shop = healthy[_LAST_LEASE_INDEX]
 
         now = datetime.now()
-        # 预估剩余可用时间（120分钟硬过期 - 距上次保活时间）
+        # 剩余可用时间 = 硬过期窗口 - 距上次保活时长。
+        #
+        # 旧实现写作 max(60, min(7200, int(7200 - elapsed)))，把负数夹成了 60 ——
+        # 一家 4 天没保活的店铺（真实剩余 -94 小时）会对外报告 60 秒，
+        # 调用方读到的语义是「还能用，但要快」，而事实是「早就失效了」。
+        # 这里不再夹下限：剩余时间如实可能是 0，由 selected 的筛选保证
+        # 租出去的店铺都在硬过期窗口内。
         if selected_shop.last_keepalive_at:
-            elapsed = (now - selected_shop.last_keepalive_at).total_seconds()
-            expires_in_sec = max(60, min(7200, int(7200 - elapsed)))
+            elapsed = token_age_seconds(selected_shop, now)
+            expires_in_sec = int(max(0, _TOKEN_HARD_TTL_SEC - elapsed))
         else:
-            expires_in_sec = 4500
+            # 从未保活：没有任何可用性证据，如实报告 0 而不是编一个乐观值
+            expires_in_sec = 0
 
         return {
             "shopName": selected_shop.shop_name,

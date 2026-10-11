@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from .copy_generation import copy_generation_port
 from .image_generation import image_generation_port
+from .image_process import image_process_port
 from .ozon_payload_preflight import ozon_payload_preflight_port
 from .pricing_calculate import pricing_calculate_port
 from .registry import _REGISTRY, register_capability
@@ -15,6 +16,7 @@ from .sellersprite import sellersprite_port
 BUILTIN_PORTS = (
     sellersprite_port,
     image_generation_port,
+    image_process_port,
     copy_generation_port,
     pricing_calculate_port,
     ozon_payload_preflight_port,

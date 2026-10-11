@@ -30,6 +30,7 @@ from erp.capabilities.registry import (  # noqa: E402
 EXPECTED_KEYS = (
     "copy_generation",
     "image_generation",
+    "image_process",
     "ozon_payload_preflight",
     "pricing_calculate",
     "sellersprite",
@@ -38,7 +39,7 @@ EXPECTED_KEYS = (
 
 @pytest.fixture(autouse=True)
 def _clean_registry():
-    """每个用例前后都还原成内置三能力，避免相互污染。"""
+    """每个用例前后都还原成内置能力集，避免相互污染。"""
     reset_registry()
     bootstrap_capabilities()
     yield
@@ -318,3 +319,139 @@ def test_payload_preflight_rejects_missing_category_ids():
     verdict = port.preflight({"typeId": 1}, [])
     assert verdict["valid"] is False
     assert any("descriptionCategoryId" in e for e in verdict["errors"])
+
+
+# ---------------------------------------------------------------------------
+# image_process：本地确定性后处理（Phase 1 点名的 image_process）
+# ---------------------------------------------------------------------------
+
+
+def test_image_process_probe_reflects_database_outage(monkeypatch):
+    """数据库不可达时无法读模板，必须降级而不是显示就绪。"""
+    from erp.core import database as core_database
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("模拟数据库断开")
+
+    monkeypatch.setattr(core_database, "ping", _boom)
+    health = get_capability("image_process").probe()
+    assert health.state == "degraded"
+    assert "模拟数据库断开" in health.detail
+
+
+def test_image_process_probe_unavailable_without_pillow(monkeypatch):
+    """Pillow 不可用时该能力整体不可用。"""
+    import builtins
+
+    real_import = builtins.__import__
+
+    def _fake_import(name, *args, **kwargs):
+        if name == "PIL" or name.startswith("PIL."):
+            raise ImportError("模拟缺少 Pillow")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _fake_import)
+    health = get_capability("image_process").probe()
+    assert health.state == "unavailable"
+    assert "Pillow" in health.detail
+
+
+def test_image_process_actually_transforms_a_real_image():
+    """必须真的处理出图片，而不是只返回成功标记。"""
+    import io
+
+    from PIL import Image
+
+    port = get_capability("image_process")
+    src = Image.new("RGB", (400, 300), (120, 30, 200))
+    buf = io.BytesIO()
+    src.save(buf, format="PNG")
+
+    out = port.process(buf.getvalue(), {"outputFormat": "webp", "quality": 80})
+    assert isinstance(out, bytes) and out, "应返回处理后的图片字节"
+    result = Image.open(io.BytesIO(out))
+    result.load()
+    assert result.format == "WEBP", "应按 outputFormat 输出 webp"
+
+
+def test_image_process_accepts_both_quality_conventions():
+    """quality 既可能是 0~1 小数也可能是 0~100 百分数，两者都必须可用。
+
+    回归防护：曾出现 `quality: 80` 被当作 0.8 再乘 100 得到 8000，
+    导致 Pillow 抛 `invalid configuration`、整条图片处理链路失败，
+    而报错完全没提 quality，极难定位。
+    """
+    import io
+
+    from PIL import Image
+
+    port = get_capability("image_process")
+    src = Image.new("RGB", (400, 300), (120, 30, 200))
+    buf = io.BytesIO()
+    src.save(buf, format="PNG")
+    payload = buf.getvalue()
+
+    as_percent = port.process(payload, {"outputFormat": "webp", "quality": 80})
+    as_fraction = port.process(payload, {"outputFormat": "webp", "quality": 0.8})
+    assert as_percent, "百分数写法必须可用"
+    assert as_fraction, "小数写法必须可用"
+    assert as_percent == as_fraction, "两种写法应等价"
+
+    for out in (as_percent, as_fraction):
+        Image.open(io.BytesIO(out)).load()
+
+
+def test_image_process_quality_edges_do_not_raise():
+    """quality 取 0 / 100 / 非法值时不得让整条链路崩掉。"""
+    import io
+
+    from PIL import Image
+
+    port = get_capability("image_process")
+    buf = io.BytesIO()
+    Image.new("RGB", (80, 60), (5, 5, 5)).save(buf, format="PNG")
+    payload = buf.getvalue()
+
+    for value in (0, 100, 1, -5, "bad"):
+        out = port.process(payload, {"outputFormat": "webp", "quality": value})
+        assert out, f"quality={value!r} 应仍能产出图片"
+        Image.open(io.BytesIO(out)).load()
+
+
+def test_image_process_delegates_to_module_engine(db_session):
+    """能力层不得自写图像逻辑，必须与业务实现逐字节一致。"""
+    import io
+
+    from PIL import Image
+    from erp.modules.media import image_engine
+    from erp.modules.media.image_engine import process_image_bytes
+
+    port = get_capability("image_process")
+    src = Image.new("RGB", (120, 90), (10, 200, 30))
+    buf = io.BytesIO()
+    src.save(buf, format="PNG")
+    payload = buf.getvalue()
+    config = {"enableZoom": True, "zoomScale": 1.2, "outputFormat": "webp"}
+
+    assert port.process(payload, config) == process_image_bytes(payload, config)
+    assert image_engine.ImageEngineError is not None
+
+
+def test_image_process_rejects_empty_input():
+    """空输入必须被拦住，不能静默返回空结果。"""
+    from erp.capabilities.contracts import CapabilityError
+
+    port = get_capability("image_process")
+    with pytest.raises(CapabilityError) as exc:
+        port.process(b"", {})
+    assert exc.value.kind == "invalid_request"
+
+
+def test_image_process_and_generation_are_distinct():
+    """生成（依赖外部 API）与处理（纯本地）失败模式不同，必须分开注册。"""
+    gen = get_capability("image_generation")
+    proc = get_capability("image_process")
+    assert gen.descriptor.key != proc.descriptor.key
+    assert gen.descriptor.version and proc.descriptor.version
+    assert gen.descriptor.meta.get("provider"), "生图应说明外部 provider"
+    assert proc.descriptor.meta.get("deterministic"), "处理应声明为本地确定性"

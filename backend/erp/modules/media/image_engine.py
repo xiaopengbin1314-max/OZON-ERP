@@ -230,6 +230,27 @@ def _fit_output(img: Image.Image, minimum_long_side: int = 0) -> Image.Image:
     return img
 
 
+def _normalize_quality(raw: Any) -> float:
+    """把配置里的 quality 归一化为 0~1 的小数。
+
+    历史坑：本函数下游按 `round(quality * 100)` 传给 Pillow，即**期望 0~1**。
+    但 `quality` 这个键名在模板 UI/导出配置里更常被写成 0~100 的百分数
+    （如 `quality: 80`）。一旦如此，`round(80*100)=8000` 会让 Pillow 抛
+    `invalid configuration`，整条上架图片处理链路直接失败——且报错信息
+    完全不提 quality，极难定位。
+
+    这里统一容错：>1 视为百分数并除以 100，其余按小数处理，最后夹到
+    [0.01, 1.0] 的合法区间（0 或负数会让 Pillow 拒绝）。
+    """
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 0.85
+    if value > 1:
+        value = value / 100.0
+    return min(max(value, 0.01), 1.0)
+
+
 def process_image_bytes(data: bytes, config: dict[str, Any] | None,
                         border_asset: bytes | None = None,
                         logo_asset: bytes | None = None) -> bytes:
@@ -239,7 +260,8 @@ def process_image_bytes(data: bytes, config: dict[str, Any] | None,
       enableZoom/zoomScale, enableBorder/borderColor/customBorderUrl,
       enableWatermark/watermarkType(text|image)/textWatermark/imageWatermarkUrl/watermarkOptions,
       enablePixelPerturbation, enableAspectRatio/aspectRatioWidth/aspectRatioHeight,
-      minimumRenderLongSide, outputFormat(webp|jpeg|png), quality
+      minimumRenderLongSide, outputFormat(webp|jpeg|png),
+      quality（0~1 小数或 0~100 百分数都可，内部归一化）
     """
     config = config or {}
     try:
@@ -281,7 +303,9 @@ def process_image_bytes(data: bytes, config: dict[str, Any] | None,
     img = _fit_output(img, int(config.get("minimumRenderLongSide") or 0))
 
     fmt = str(config.get("outputFormat") or "webp").lower()
-    quality = float(config.get("quality") or (0.8 if img.width * img.height > 5_000_000 else 0.85))
+    default_quality = 0.8 if img.width * img.height > 5_000_000 else 0.85
+    raw_quality = config.get("quality")
+    quality = _normalize_quality(raw_quality) if raw_quality not in (None, "") else default_quality
     buffer = io.BytesIO()
     if fmt in ("jpg", "jpeg"):
         img.convert("RGB").save(buffer, format="JPEG", quality=round(quality * 100))

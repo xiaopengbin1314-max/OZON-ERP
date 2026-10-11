@@ -125,3 +125,59 @@ def test_image_generation_prompt_required():
     with pytest.raises(CapabilityError):
         port.generate(None, "")
     assert AIImageError is not None
+
+
+# ---------------------------------------------------------------------------
+# /api/v1/capabilities 发现契约（架构规划 Phase 1 验收第 1 条）
+# ---------------------------------------------------------------------------
+
+
+def test_v1_capabilities_exposes_real_health_not_static_claims():
+    """v1 发现清单必须带真实能力与健康状态，供外部编排判断。"""
+    from erp.main import list_api_capabilities
+
+    payload = list_api_capabilities()
+    assert payload["api_version"] == "v1"
+    # 模块清单保持向后兼容
+    assert payload["modules"]
+    # 新增的能力真相
+    assert "capabilities" in payload, "v1 清单必须暴露真实能力，否则调用方只能猜"
+    assert "capability_summary" in payload
+    keys = [c["key"] for c in payload["capabilities"]]
+    assert set(EXPECTED_KEYS) <= set(keys)
+    for cap in payload["capabilities"]:
+        health = cap["health"]
+        assert health["state"] in {"ready", "degraded", "unconfigured", "unavailable"}
+        assert health["checked_at"]
+
+
+def test_v1_capabilities_summary_matches_capability_list():
+    """汇总数字必须与逐项状态一致，不能出现对不上的看板。"""
+    from erp.main import list_api_capabilities
+
+    payload = list_api_capabilities()
+    summary = payload["capability_summary"]
+    caps = payload["capabilities"]
+    assert summary["total"] == len(caps)
+    for state in ("ready", "degraded", "unconfigured", "unavailable"):
+        actual = sum(1 for c in caps if c["health"]["state"] == state)
+        assert summary[state] == actual, f"{state} 统计与逐项不一致"
+
+
+def test_v1_capabilities_probe_false_skips_health_probe(monkeypatch):
+    """?probe=false 只取静态元数据，不得触发下游探测。"""
+    from erp.capabilities import registry as registry_module
+    from erp.main import list_api_capabilities
+
+    calls: list[str] = []
+
+    def _boom(port):
+        calls.append(port.descriptor.key)
+        raise AssertionError("probe=false 时不应执行健康探测")
+
+    monkeypatch.setattr(registry_module, "probe_capability", _boom)
+    payload = list_api_capabilities(probe=False)
+    assert calls == []
+    assert payload["capabilities"], "仍需返回静态能力元数据"
+    for cap in payload["capabilities"]:
+        assert "health" not in cap

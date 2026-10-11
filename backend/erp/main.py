@@ -126,16 +126,29 @@ def list_modules() -> dict[str, object]:
 
 
 @app.get("/api/v1/capabilities")
-def list_api_capabilities() -> dict[str, object]:
+def list_api_capabilities(probe: bool = True) -> dict[str, object]:
     """统一能力清单：从 registry 自动发现所有模块及其 API 操作。
 
     供外部系统 / agent / n8n 等发现能力，无需在入口写任何模块特判。
+
+    ``capabilities`` / ``capability_summary`` 是真实能力与其**实际健康探测
+    结果**（架构规划 Phase 1 验收第 1 条：未实现或未配置的能力必须如实标记，
+    不能以静态描述推断为运行正常）。外部调用方在编排前应先看 health.state，
+    不要假定 ``ready``。
+
+    传 ``?probe=false`` 可跳过健康探测，只取静态元数据（探测会真实调用下游，
+    高频轮询时用它避免给外部服务造成压力）。
     """
+    from .capabilities.registry import capability_catalog, capability_summary
+
+    catalog = capability_catalog(probe=probe)
     return {
         "api_version": "v1",
         "scope": "local",
         "authentication": "not_configured",
         "modules": [module.api_info() for module in modules],
+        "capabilities": catalog,
+        "capability_summary": capability_summary(catalog),
     }
 
 

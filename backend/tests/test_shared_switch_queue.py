@@ -498,3 +498,74 @@ def test_close_shared_browser_requires_running_session():
     """未运行时会话请求关闭应如实返回 ok=False。"""
     k = OzonShopSessionKeeper()
     assert k.close_shared_identity_browser(888888)["ok"] is False
+
+
+# ---------------------------------------------------------------------------
+# ERP 重启后的队列状态核对
+# ---------------------------------------------------------------------------
+
+
+def test_reconcile_marks_abandoned_items_interrupted():
+    """重启后遗留的 running 队列应被如实标记为中断，不留假运行态。"""
+    queue = _queue_with_items([
+        {**_item(51, "700501"), "status": "success", "message": "已切换"},
+        {**_item(52, "700502"), "status": "switching", "message": "切换中"},
+        _item(53, "700503"),
+    ])
+    result = queue.reconcile_after_restart()
+    assert result["changed"] is True
+    assert result["interrupted"] == 2
+
+    status = queue.status()
+    assert status["running"] is False
+    assert "ERP 已重启" in status["message"]
+    by_id = {item["shopId"]: item for item in status["items"]}
+    # 已完成的店铺不被改写
+    assert by_id[51]["status"] == "success"
+    assert by_id[52]["status"] == "interrupted"
+    assert by_id[53]["status"] == "interrupted"
+
+
+def test_reconcile_is_noop_for_idle_and_finished_queue():
+    """空闲或已结束的队列不应被改写。"""
+    idle = SharedSwitchQueue()
+    assert idle.reconcile_after_restart()["changed"] is False
+
+    finished = _queue_with_items([{**_item(54, "700504"), "status": "success"}])
+    finished._state["running"] = False
+    assert finished.reconcile_after_restart()["changed"] is False
+
+
+def test_reconcile_does_not_touch_running_items_via_http(api_client, db_session, monkeypatch):
+    """重启核对后队列不再显示运行中，停止接口也不应对幽灵队列操作。"""
+    from erp.modules.store import switch_queue as switch_queue_module
+
+    queue = switch_queue_module.switch_queue
+    try:
+        # 直接复位为干净初始态（不经过 reset，避免受上一条残留状态影响）
+        queue._state = SharedSwitchQueue._idle_state()
+        monkeypatch.setattr(
+            switch_queue_module.job_store, "submit",
+            lambda module, title, worker: {"id": "job-reconcile"},
+        )
+        anchor = _make_shop(db_session, "RA", "773001", "ra@example.com")
+        target = _make_shop(db_session, "RT", "773002", "ra@example.com")
+        started = api_client.post(
+            "/api/v1/ozon/ck/shared-identity-batch",
+            json={"shopIds": [target.id], "anchorShopId": anchor.id},
+        )
+        assert started.status_code == 200, started.text
+        assert started.json()["running"] is True
+
+        # 模拟 ERP 重启：状态里仍是 running，但进程内已无执行线程
+        reconciled = queue.reconcile_after_restart()
+        assert reconciled["changed"] is True
+        assert api_client.get("/api/v1/ozon/ck/shared-identity-batch").json()["running"] is False
+
+        # 队列已不再运行，停止接口应如实报错而不是操作幽灵队列
+        stop = api_client.post("/api/v1/ozon/ck/shared-identity-batch/stop")
+        assert stop.status_code == 400
+        assert "没有正在运行" in stop.json()["detail"]
+    finally:
+        # 该队列是进程级单例，测试后必须复位，避免污染其他测试文件
+        queue._state = SharedSwitchQueue._idle_state()

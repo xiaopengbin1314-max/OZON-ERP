@@ -29,6 +29,24 @@ jobs.register_executor("selection", max_workers=1)
 
 
 @app.on_event("startup")
+def _reconcile_shared_switch_queue() -> None:
+    """核对上一进程遗留的共享账号批量切店队列状态。
+
+    队列状态保存在进程内存里，进程退出即丢失；若不处理，界面会一直显示
+    「运行中」并允许点停止，而对一个已经不存在的队列操作。这里在启动时
+    把遗留的 pending/switching 项如实标记为中断。
+    """
+    try:
+        from .modules.store.switch_queue import switch_queue
+
+        result = switch_queue.reconcile_after_restart()
+        if result.get("changed"):
+            print(f"[共享切店队列] ERP 重启核对：{result.get('interrupted', 0)} 家店铺未处理完成")
+    except Exception as exc:  # noqa: BLE001 - 启动核对失败不应阻断服务
+        print(f"[共享切店队列] 启动核对失败: {exc}")
+
+
+@app.on_event("startup")
 def _start_publish_poller() -> None:
     """后台定时轮询处理中的发布任务。
 

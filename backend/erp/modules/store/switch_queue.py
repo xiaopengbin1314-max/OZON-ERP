@@ -82,6 +82,33 @@ class SharedSwitchQueue:
             self._state = self._idle_state()
             return self.status()
 
+    def reconcile_after_restart(self) -> dict[str, Any]:
+        """Reconcile queue state left behind by a previous ERP process.
+
+        The queue lives in process memory, so a restart silently discards it
+        while ``jobs.json`` marks the run ``interrupted``.  Rather than leaving a
+        stale "running" view, mark the abandoned run honestly so the UI does not
+        offer stop/reset against a queue that no longer exists.
+        """
+        with self._lock:
+            if not self._state.get("total") and not self._state.get("running"):
+                return {"changed": False, "reason": "无遗留队列状态"}
+            if self._state.get("running"):
+                abandoned = [
+                    item for item in self._state.get("items", [])
+                    if item.get("status") in {"pending", "switching"}
+                ]
+                for item in abandoned:
+                    item["status"] = "interrupted"
+                    item["message"] = "ERP 进程重启，该店铺未处理完成"
+                self._state["running"] = False
+                self._state["message"] = (
+                    f"ERP 已重启：上次批量切店中断，{len(abandoned)} 家店铺未处理完成"
+                )
+                self._state["finishedAt"] = datetime.now().isoformat(timespec="seconds")
+                return {"changed": True, "interrupted": len(abandoned)}
+            return {"changed": False, "reason": "队列已结束，无需处理"}
+
     def _update(self, **changes: Any) -> None:
         with self._lock:
             self._state.update(changes)

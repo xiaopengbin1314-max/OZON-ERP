@@ -700,10 +700,28 @@ async function saveFastPasteCk() {
   }
   pasteCkSaving.value = true
   try {
-    await http.put(`/api/v1/ozon/ck/shops/${pasteCkTarget.value.id}`, {
+    const res = await http.put<{
+      success?: boolean
+      ckStatus?: string
+      lastErrorMsg?: string | null
+    }>(`/api/v1/ozon/ck/shops/${pasteCkTarget.value.id}`, {
       cookieHeader: pasteCkValue.value.trim(),
     })
-    toast(`已更新店铺「${pasteCkTarget.value.shopName}」的 Cookie，状态恢复为健康`, 'success')
+    // 后端只在「结构上是合格凭证」时才会置为 active；即便如此也**没有**
+    // 向 Ozon 验证过它真的可用。不要承诺「已恢复健康」。
+    if (res.data?.ckStatus === 'active') {
+      toast(
+        `已保存店铺「${pasteCkTarget.value.shopName}」的 Cookie。` +
+          `注意：这是本地保存，尚未向 Ozon 验证，请点「静默保活」确认真实可用。`,
+        'success',
+      )
+    } else {
+      toast(
+        `已保存 Cookie，但未通过格式校验，店铺仍标记为需保活：` +
+          `${res.data?.lastErrorMsg || '凭证结构不完整'}`,
+        'error',
+      )
+      }
     showPasteCkDialog.value = false
     await loadCkShops()
   } catch (err) {
@@ -1262,7 +1280,22 @@ onMounted(load)
               </td>
               <td><span :style="{ color: shop.consecutiveFails ? '#dc2626' : '#64748b' }">{{ shop.consecutiveFails }}</span></td>
               <td>
-                <span v-if="shop.hasCookie" class="cookie-tag active" :title="shop.cookiePreview">✓ 5域凭证有效</span>
+                <!--
+                  不要把「有 CK 字段」说成「凭证有效」。
+                  hasCookie 只代表数据库里存过一串 Cookie，与它是否还能通过
+                  Ozon 校验无关 —— 实测 23 家店都有 CK，但 ck_status=active 的
+                  是 0 家。旧文案「✓ 5域凭证有效」会让全部失效店铺看起来正常。
+                -->
+                <span
+                  v-if="shop.ckStatus === 'active' && shop.hasCookie"
+                  class="cookie-tag active"
+                  :title="shop.cookiePreview"
+                >✓ 凭证有效</span>
+                <span
+                  v-else-if="shop.hasCookie"
+                  class="cookie-tag missing"
+                  :title="shop.lastErrorMsg || shop.cookiePreview"
+                >⚠ 凭证已失效</span>
                 <span v-else class="cookie-tag missing">待采集/未导入</span>
               </td>
               <td><span class="time-cell">{{ shop.lastKeepaliveAt || '—' }}</span></td>

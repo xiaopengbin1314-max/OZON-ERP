@@ -73,6 +73,81 @@ def test_seller_shop_crud_and_stats(api_client, db_session):
     assert api_client.get(f"/api/v1/ozon/ck/shops/{shop_id}").status_code == 404
 
 
+def test_pasted_garbage_cookie_does_not_mark_shop_active(api_client, db_session):
+    """垃圾串不得被标记为健康，否则会污染健康池。
+
+    旧实现只看「是否包含 __Secure-access-token 子串」，
+    于是 "hello __Secure-access-token world" 也会被接受，把店铺置为 active、
+    清零失败次数，并在前端提示「状态恢复为健康」。而租借接口正是以 active
+    为筛选条件，因此这会直接放出不可用的会话。
+    """
+    created = api_client.post(
+        "/api/v1/ozon/ck/shops",
+        json={"shopName": "垃圾CK店铺", "clientId": "990777"},
+    )
+    assert created.status_code == 200, created.text
+    shop_id = created.json()["id"]
+
+    res = api_client.put(
+        f"/api/v1/ozon/ck/shops/{shop_id}",
+        json={"cookieHeader": "hello __Secure-access-token world"},
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["ckStatus"] != "active", (
+        "散文串被当成了有效凭证，会把不可用店铺放进健康池"
+    )
+    assert data["lastErrorMsg"], "应如实说明为何不认为它是有效凭证"
+
+    api_client.delete(f"/api/v1/ozon/ck/shops/{shop_id}")
+
+
+def test_pasted_wellformed_cookie_marks_shop_active(api_client):
+    """结构合法的 Cookie 仍应被接受（不能因为收紧校验而误伤正常导入）。"""
+    created = api_client.post(
+        "/api/v1/ozon/ck/shops",
+        json={"shopName": "正常CK店铺", "clientId": "990778"},
+    )
+    assert created.status_code == 200, created.text
+    shop_id = created.json()["id"]
+
+    res = api_client.put(
+        f"/api/v1/ozon/ck/shops/{shop_id}",
+        json={
+            "cookieHeader": "__Secure-access-token=token_abc; sc_company_id=990778"
+        },
+    )
+    assert res.status_code == 200
+    assert res.json()["ckStatus"] == "active"
+
+    api_client.delete(f"/api/v1/ozon/ck/shops/{shop_id}")
+
+
+def test_assess_pasted_ck_rejects_non_cookie_inputs():
+    """格式判定：只拦明显不是 Cookie 的输入，不做有效性判断。"""
+    from erp.modules.store.service import assess_pasted_ck
+
+    # 拒绝：不是 name=value 形态 / 缺必需字段 / 空
+    for bad, why in (
+        ("", "空串"),
+        ("hello __Secure-access-token world", "散文"),
+        ("__Secure-access-token=", "只有名字没有值"),
+        ("sc_company_id=12345", "缺少必需字段"),
+    ):
+        ok, reason = assess_pasted_ck(bad, "990001")
+        assert ok is False, f"{why} 不应被接受"
+        assert reason, f"{why} 应给出原因"
+
+    # 接受：结构上是合法 Cookie（有效性由 Ozon 接口判断，不在此函数职责内）
+    for good in (
+        "__Secure-access-token=token_abc; sc_company_id=990001",
+        "__Secure-access-token=x" * 1,
+        "a=1; __Secure-access-token=whatever; b=2",
+    ):
+        ok, reason = assess_pasted_ck(good, "990001")
+        assert ok is True, f"{good!r} 结构合法却被拒绝：{reason}"
+
+
 def test_cookie_matches_shop_helper():
     """归属判定：一致放行、不一致拒绝、缺字段按老数据放行。"""
     from erp.modules.store.keeper import _cookie_matches_shop

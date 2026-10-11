@@ -23,6 +23,57 @@ class StoreError(ValueError):
     """业务错误，router 层转为 HTTP 4xx。"""
 
 
+# 判定「粘进来的 CK 串」是否具备可用的基本结构。
+#
+# 重要边界：本函数**不是**会话有效性校验 —— 真正的有效性只能由 Ozon 接口
+# 回答（keeper 的 /api/v1/search 探针）。这里只拦住明显不可能工作的输入，
+# 避免把垃圾串标成 active 从而污染健康池。
+_CK_REQUIRED_COOKIE = "__Secure-access-token"
+
+
+def assess_pasted_ck(ck: str, client_id: str | None = None) -> tuple[bool, str]:
+    """判断粘入的 Cookie 串是否结构上像一份可用的 Ozon 卖家凭证。
+
+    返回 ``(是否接受, 原因)``；原因为空表示接受。
+
+    之所以不能只看子串：``"hello __Secure-access-token world"`` 也包含该
+    子串，但它显然不是 Cookie。因此要求该字段以 ``name=value`` 形式出现，
+    且值非空。
+    """
+    raw = (ck or "").strip()
+    if not raw:
+        return False, "Cookie 为空"
+
+    if _CK_REQUIRED_COOKIE not in raw:
+        return False, f"缺少 {_CK_REQUIRED_COOKIE} 字段，不像是 Ozon 卖家凭证"
+
+    # 逐段解析 name=value，要求必需字段有非空的真实取值。
+    token_value = ""
+    for part in raw.split(";"):
+        seg = part.strip()
+        if not seg or "=" not in seg:
+            continue
+        name, _, value = seg.partition("=")
+        if name.strip() == _CK_REQUIRED_COOKIE:
+            token_value = value.strip()
+            break
+
+    if not token_value:
+        return False, f"{_CK_REQUIRED_COOKIE} 没有取值，不是有效凭证"
+
+    # 形如 "hello __Secure-access-token world" 的散文不会以 name=value 命中，
+    # 走到这里说明字段名没有以分号分隔出现 —— 再兜一道。
+    if "=" not in raw:
+        return False, "不是 Cookie 格式（缺少 name=value）"
+
+    # 只要求「有非空取值」，不设长度下限。
+    # 长度不是可靠信号：真实 Ozon token 是很长的 JWT，但拿长度当门槛会误伤
+    # 手工测试/脱敏样本（如 token_abc），而这类串在格式上其实是合法的。
+    # 真正的有效性只能由 Ozon 接口回答（see keeper 的 /api/v1/search 探针），
+    # 本函数只负责拦住明显不是 Cookie 的输入。
+    return True, ""
+
+
 def store_dict(store: Store, mask_key: bool = True, ck_status: str | None = None) -> dict[str, Any]:
     """行转前端字典：布尔/驼峰转换 + api_key 掩码（与旧响应结构一致）。"""
     data = {
@@ -621,7 +672,8 @@ def create_seller_shop(
 
     from datetime import timedelta
     p_dir = profile_dir or get_default_profile_dir(cid)
-    has_valid_ck = bool(cookie_header and "__Secure-access-token" in cookie_header)
+    # 与 update_seller_shop 使用同一判定，避免「新建宽松、更新严格」的不一致。
+    has_valid_ck, ck_reason = assess_pasted_ck(cookie_header or "", cid)
     shop = OzonSellerShop(
         shop_name=shop_name.strip() or f"Shop-{cid}",
         client_id=cid,
@@ -634,6 +686,7 @@ def create_seller_shop(
         ck_status="active" if has_valid_ck else "renewing",
         last_keepalive_at=datetime.now() if has_valid_ck else None,
         next_renew_at=datetime.now() + timedelta(minutes=75) if has_valid_ck else None,
+        last_error_msg=None if has_valid_ck else (ck_reason or "尚未导入有效 CK"),
     )
     session.add(shop)
     session.flush()
@@ -667,12 +720,23 @@ def update_seller_shop(
     if "cookieHeader" in updates:
         ck = str(updates["cookieHeader"]).strip()
         shop.cookie_header = ck or None
-        if ck and "__Secure-access-token" in ck:
-            shop.ck_status = "active"
-            shop.consecutive_fails = 0
-            shop.last_keepalive_at = datetime.now()
-            shop.next_renew_at = datetime.now() + timedelta(minutes=75)
-            shop.last_error_msg = None
+        if ck:
+            ok, why = assess_pasted_ck(ck, shop.client_id)
+            if ok:
+                shop.ck_status = "active"
+                shop.consecutive_fails = 0
+                shop.last_keepalive_at = datetime.now()
+                shop.next_renew_at = datetime.now() + timedelta(minutes=75)
+                shop.last_error_msg = None
+            else:
+                # 粘进来的串连基本结构都不满足，不能标记为健康。
+                # 旧实现只判断「是否包含 __Secure-access-token 子串」，
+                # 于是 "__Secure-access-token=garbage" 甚至
+                # "hello __Secure-access-token world" 都会被判为有效，
+                # 把店铺置为 active 并清零失败次数，同时前端提示「已恢复健康」。
+                # 这会直接污染健康池 —— 租借接口正是以 active 为筛选条件的。
+                shop.ck_status = "renewing"
+                shop.last_error_msg = why
 
     session.flush()
     return shop

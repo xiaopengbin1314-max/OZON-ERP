@@ -227,6 +227,9 @@ def test_sync_cookies_command_writes_to_active_shop(api_env, db_session, monkeyp
             return [
                 {"name": "__Secure-access-token", "value": "cmd_token",
                  "domain": "seller.ozon.ru"},
+                # 必须带上目标店铺自己的公司标识，否则归属校验会拒绝写回
+                {"name": "sc_company_id", "value": "784002",
+                 "domain": "seller.ozon.ru"},
             ]
 
         def storage_state(self):
@@ -273,6 +276,94 @@ def test_sync_cookies_command_writes_to_active_shop(api_env, db_session, monkeyp
         with k._identity_lock:
             k._identity_sessions.pop(anchor_id, None)
             k._identity_commands.pop(anchor_id, None)
+
+
+def test_cookie_writeback_refuses_ck_from_another_company(api_env, db_session, monkeypatch):
+    """浏览器当前持有的 CK 属于别的公司时，绝不能写进这家店的记录。
+
+    共享账号下所有店铺共用一个浏览器。若切店没真正生效（或被重定向），
+    上下文里的 sc_company_id 仍是上一家公司的；此时若无条件写回，
+    就会把 B 店的令牌写进 A 店，后续 cookie_header_to_playwright_cookies
+    会在很远的保活环节抛「sc_company_id 不一致」，根因难以定位。
+    """
+    _bind_session_scope(monkeypatch, api_env["factory"])
+    shop = _make_shop(db_session, "MismatchShop", "785001", "mm@example.com")
+    shop.cookie_header = "__Secure-access-token=original_token; sc_company_id=785001"
+    db_session.commit()
+    shop_id = shop.id
+
+    k = OzonShopSessionKeeper()
+
+    class OtherCompanyContext:
+        def cookies(self, urls):
+            # 令牌是别人家公司的
+            return [
+                {"name": "__Secure-access-token", "value": "other_company_token",
+                 "domain": "seller.ozon.ru"},
+                {"name": "sc_company_id", "value": "999999",
+                 "domain": "seller.ozon.ru"},
+            ]
+
+        def storage_state(self):
+            return {"cookies": []}
+
+    k._sync_identity_cookies(shop_id, OtherCompanyContext())
+
+    with keeper_module.session_scope() as s:
+        refreshed = s.get(OzonSellerShop, shop_id)
+        assert refreshed.cookie_header == \
+            "__Secure-access-token=original_token; sc_company_id=785001", \
+            "公司不匹配的 Cookie 必须被拒绝，否则会造成店铺间 CK 串号"
+
+
+def test_sync_cookies_command_reports_failure_when_ownership_rejected(
+    api_env, db_session, monkeypatch
+):
+    """归属校验拒绝写入时，命令必须报 ok=False，不能因店里本来就有旧 CK 而谎报成功。"""
+    _bind_session_scope(monkeypatch, api_env["factory"])
+    shop = _make_shop(db_session, "RejectShop", "786001", "rej@example.com")
+    shop.cookie_header = "__Secure-access-token=stale_but_present; sc_company_id=786001"
+    db_session.commit()
+    shop_id = shop.id
+
+    k = OzonShopSessionKeeper()
+
+    class WrongCompanyContext:
+        def cookies(self, urls):
+            return [
+                {"name": "__Secure-access-token", "value": "someone_else",
+                 "domain": "seller.ozon.ru"},
+                {"name": "sc_company_id", "value": "111111", "domain": "seller.ozon.ru"},
+            ]
+
+        def storage_state(self):
+            return {"cookies": []}
+
+    class FakePageWithContext:
+        url = "https://seller.ozon.ru/app/products"
+        context = WrongCompanyContext()
+
+    try:
+        with k._identity_lock:
+            k._identity_sessions[shop_id] = {
+                "running": True, "shared": True,
+                "active_shop_id": shop_id, "active_client_id": "786001",
+                "cookie_sync_seq": 1,
+            }
+            k._identity_commands[shop_id] = [{"action": "sync_cookies", "seq": 1}]
+        k._process_identity_commands(shop_id, FakePageWithContext())
+
+        with k._identity_lock:
+            assert k._identity_sessions[shop_id]["cookie_sync_ok"] is False, \
+                "被拒绝的写入不得报成功"
+        with keeper_module.session_scope() as s:
+            refreshed = s.get(OzonSellerShop, shop_id)
+            assert refreshed.cookie_header == \
+                "__Secure-access-token=stale_but_present; sc_company_id=786001"
+    finally:
+        with k._identity_lock:
+            k._identity_sessions.pop(shop_id, None)
+            k._identity_commands.pop(shop_id, None)
 
 
 def test_switch_requires_matching_company_id(monkeypatch):

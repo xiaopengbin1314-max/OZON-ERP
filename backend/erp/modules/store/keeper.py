@@ -464,9 +464,25 @@ class OzonShopSessionKeeper:
               )).slice(0, 15).map(pick);
               const buttons = Array.from(document.querySelectorAll('button'))
                 .slice(0, 40).map(pick);
+              // 公司切换器的可点击元素：真实切店需要点它，光有 API 校验不够。
+              // 这里额外记录候选的可点击节点与其稳定定位特征，供后续编写
+              // 「按真实控件切换」的逻辑使用。
+              const clickables = Array.from(document.querySelectorAll(
+                '[data-testid],[role="button"],button,a[href*="compan" i]'
+              )).filter(el => {
+                const t = ((el.innerText || el.textContent || '') + ' ' +
+                           (el.getAttribute('aria-label') || '') + ' ' +
+                           (el.getAttribute('data-testid') || '')).toLowerCase();
+                return /compan|公司|магазин|shop|сменить|switch|切换/.test(t);
+              }).slice(0, 20).map(el => ({
+                ...pick(el),
+                clickable: typeof el.click === 'function',
+                href: el.getAttribute && (el.getAttribute('href') || ''),
+              }));
               return {
                 title: document.title,
                 switchers: switchers,
+                clickableSwitchCandidates: clickables,
                 buttonSample: buttons,
                 cookieCompanyId: (document.cookie.match(/sc_company_id=([^;]+)/) || [])[1] || '',
                 localStorageCompany: Object.keys(localStorage)
@@ -476,6 +492,47 @@ class OzonShopSessionKeeper:
             }""")
         except Exception as exc:  # noqa: BLE001
             evidence["dom"] = {"error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+
+        # 3) 记录「切店时页面到底发了哪些请求」。
+        #
+        # 这是本轮最需要补齐的证据：现有实现靠「切完再调 /api/v1/search 比对
+        # company_id」来判定成功，但没人知道 Ozon 官方 UI 切店究竟调了哪个
+        # 接口。与其猜，不如在样本页面上挂一个短时监听器，把切换期间真正发生
+        # 的 XHR/fetch 记录下来，交给开发据此把切店从「改 URL」升级为
+        # 「复刻官方切换动作」。
+        try:
+            evidence["networkDuringSwitch"] = page.evaluate("""async () => {
+              const hits = [];
+              const ofetch = window.fetch;
+              const oopen = window.XMLHttpRequest && window.XMLHttpRequest.prototype.open;
+              window.fetch = function(...args) {
+                try {
+                  const url = String(args[0] && args[0].url ? args[0].url : args[0]);
+                  if (/compan|switch|context|tenant/i.test(url)) {
+                    hits.push({kind:'fetch', url: url.slice(0, 200)});
+                  }
+                } catch(e) {}
+                return ofetch.apply(this, args);
+              };
+              if (oopen) {
+                window.XMLHttpRequest.prototype.open = function(method, url, ...rest) {
+                  try {
+                    const u = String(url);
+                    if (/compan|switch|context|tenant/i.test(u)) {
+                      hits.push({kind:'xhr', method: String(method), url: u.slice(0, 200)});
+                    }
+                  } catch(e) {}
+                  return oopen.call(this, method, url, ...rest);
+                };
+              }
+              // 观察 5 秒，给用户/自动化留出触发切换的时间
+              await new Promise(resolve => setTimeout(resolve, 5000));
+              window.fetch = ofetch;
+              if (oopen) { window.XMLHttpRequest.prototype.open = oopen; }
+              return {observedMs: 5000, hits: hits.slice(0, 40)};
+            }""")
+        except Exception as exc:  # noqa: BLE001
+            evidence["networkDuringSwitch"] = {"error": f"{type(exc).__name__}: {str(exc)[:120]}"}
 
         return evidence
 
@@ -1390,7 +1447,9 @@ class OzonShopSessionKeeper:
             self._queue_identity_command(shop_id, {"action": "dump_switch_mechanism"})
         except ValueError as exc:
             return {"ok": False, "reason": str(exc)}
-        deadline = time.monotonic() + 15
+        # 采样本身包含「观察 5 秒网络请求」以及若干次可能较慢的探针请求，
+        # 15 秒的等待窗口会让采样在正常耗时下被误判为超时。
+        deadline = time.monotonic() + 45
         while time.monotonic() < deadline:
             with self._identity_lock:
                 state = self._identity_sessions.get(shop_id) or {}

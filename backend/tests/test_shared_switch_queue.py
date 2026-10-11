@@ -1156,6 +1156,97 @@ def test_dump_switch_mechanism_survives_page_errors():
     assert "error" in evidence["dom"]
 
 
+def test_dump_switch_mechanism_records_network_and_clickables():
+    """采样必须包含「真实切换所需的可点击元素」与「切换期间的网络请求」。
+
+    这是把切店从「改 URL + 接口校验」升级为「复刻官方切换动作」的依据：
+    没有这两项，开发者只能凭空猜选择器和接口。
+    """
+    k = OzonShopSessionKeeper()
+
+    class RecordingPage:
+        url = "https://seller.ozon.ru/app/products?company_id=700002"
+
+        def __init__(self):
+            self.scripts: list[str] = []
+
+        def evaluate(self, script, arg=None):
+            text = str(script)
+            self.scripts.append(text)
+            if "clickableSwitchCandidates" in text:
+                return {
+                    "title": "Ozon Seller",
+                    "switchers": [],
+                    "clickableSwitchCandidates": [
+                        {"tag": "BUTTON", "text": "AI-23", "testid": "company-switch",
+                         "clickable": True}
+                    ],
+                    "buttonSample": [],
+                    "cookieCompanyId": "700002",
+                    "localStorageCompany": [],
+                }
+            if "observedMs" in text:
+                return {"observedMs": 5000,
+                        "hits": [{"kind": "fetch", "url": "/api/v1/company/switch"}]}
+            return {"status": 200, "body": {}}
+
+    page = RecordingPage()
+    evidence = k._dump_switch_mechanism(page)
+
+    assert "clickableSwitchCandidates" in evidence["dom"]
+    assert evidence["dom"]["clickableSwitchCandidates"][0]["clickable"] is True
+    assert "networkDuringSwitch" in evidence
+    assert evidence["networkDuringSwitch"]["observedMs"] == 5000
+    assert evidence["networkDuringSwitch"]["hits"], "必须记录切换期间的请求"
+
+
+def test_dump_switch_mechanism_network_probe_is_bounded():
+    """网络观察必须是有限时长，否则会挂死浏览器线程。
+
+    采样在浏览器线程内串行执行，若观察时间无上限，整个共享浏览器都会卡住。
+    """
+    k = OzonShopSessionKeeper()
+
+    class Page:
+        url = "https://seller.ozon.ru/"
+
+        def evaluate(self, script, arg=None):
+            text = str(script)
+            if "observedMs" in text:
+                # 断言脚本里写死的等待时间是有限且合理的
+                import re
+
+                match = re.search(r"setTimeout\(resolve,\s*(\d+)\)", text)
+                assert match, "网络观察脚本应包含有限等待"
+                assert int(match.group(1)) <= 10_000, "观察时长不得超过 10 秒"
+                return {"observedMs": int(match.group(1)), "hits": []}
+            return {}
+
+    evidence = k._dump_switch_mechanism(Page())
+    assert evidence["networkDuringSwitch"]["observedMs"] <= 10_000
+
+
+def test_dump_switch_mechanism_wait_budget_exceeds_sampling_time():
+    """后端等待窗口必须大于采样自身耗时，否则正常采样会被误报为超时。
+
+    采样含 5 秒网络观察 + 若干探针请求；等待窗口过小会让用户看到
+    「采样超时」，而实际后端仍在正常采样。
+    """
+    import inspect
+
+    source = inspect.getsource(OzonShopSessionKeeper.dump_shared_switch_mechanism)
+    # 提取 deadline 秒数
+    import re
+
+    match = re.search(r"time\.monotonic\(\)\s*\+\s*(\d+)", source)
+    assert match, "应能读取等待窗口"
+    budget = int(match.group(1))
+    assert budget >= 40, (
+        f"等待窗口 {budget}s 不足以覆盖 5s 网络观察 + 探针请求，"
+        "正常采样会被误判为超时"
+    )
+
+
 def test_dump_switch_mechanism_requires_existing_shop(api_client, db_session):
     """店铺不存在时接口返回 404。"""
     res = api_client.post("/api/v1/ozon/ck/shops/999999/shared-identity-dump-switch")

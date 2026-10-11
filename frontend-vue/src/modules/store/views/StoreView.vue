@@ -477,6 +477,10 @@ async function dumpSwitchMechanism(shop: SellerShopItem) {
   try {
     const res = await http.post<{ ok: boolean; mechanism: Record<string, unknown> }>(
       `/api/v1/ozon/ck/shops/${anchorId}/shared-identity-dump-switch`,
+      undefined,
+      // 采样包含「观察 5 秒网络请求」+ 若干探针请求；默认 30s 客户端超时不够，
+      // 会让前端提前中断并报失败（后端其实仍在正常采样）。后端等待窗口是 45s。
+      { timeout: 60_000 },
     )
     switchMechanism.value = res.data.mechanism
     showSwitchMechanism.value = true

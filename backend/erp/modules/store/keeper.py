@@ -70,6 +70,33 @@ def _token_age_seconds(shop: Any) -> float:
     return token_age_seconds(shop)
 
 
+# 保活失败后的重试节奏：连续失败越多，冷却越久，直至进入长冷却。
+# 依据：绝大多数连续失败源于「该店铺需要人工重新登录」，而不是瞬时网络抖动；
+# 对这种店铺每分钟重试一次毫无意义（实测已有店铺累计失败约 2000 次）。
+_RENEWAL_BACKOFF_STEPS_SEC = (60, 300, 900, 3600)
+_RENEWAL_BACKOFF_MAX_SEC = 6 * 3600
+
+
+def _renewal_backoff_seconds(consecutive_fails: int) -> int:
+    """按连续失败次数给出下次重试的冷却秒数（指数式递增，封顶 6 小时）。"""
+    try:
+        fails = int(consecutive_fails or 0)
+    except (TypeError, ValueError):
+        fails = 0
+    if fails <= 0:
+        return _RENEWAL_BACKOFF_STEPS_SEC[0]
+    index = min(fails - 1, len(_RENEWAL_BACKOFF_STEPS_SEC) - 1)
+    seconds = _RENEWAL_BACKOFF_STEPS_SEC[index]
+    if fails > len(_RENEWAL_BACKOFF_STEPS_SEC):
+        seconds = _RENEWAL_BACKOFF_MAX_SEC
+    return seconds
+
+
+def renewal_backoff_seconds(consecutive_fails: int) -> int:
+    """公开别名（供测试与外部调用）。"""
+    return _renewal_backoff_seconds(consecutive_fails)
+
+
 def get_shared_profile_dir(login_email: str = "") -> str:
     """Return one stable browser profile for an Ozon login account.
 
@@ -1732,6 +1759,14 @@ class OzonShopSessionKeeper:
                         row.consecutive_fails = (row.consecutive_fails or 0) + 1
                         row.ck_status = "expired" if row.consecutive_fails >= 2 else "renewing"
                         row.last_error_msg = err_msg[:500]
+                        # 失败后必须把 next_renew_at 往后推，否则该店铺永远处于
+                        # 「已到期」状态，守护线程每轮都会重试，失败次数无上限增长
+                        # （实测有三家店已达 ~2000 次）。这里用指数退避并在达到
+                        # 上限后进入长冷却：持续失败通常意味着需要人工重新登录，
+                        # 高频重试只是白白消耗服务器资源与 Ozon 请求配额。
+                        row.next_renew_at = datetime.now() + timedelta(
+                            seconds=_renewal_backoff_seconds(row.consecutive_fails)
+                        )
                         s.flush()
             return {
                 "success": False,
@@ -1876,6 +1911,10 @@ class OzonShopSessionKeeper:
         shop.consecutive_fails = (shop.consecutive_fails or 0) + 1
         shop.ck_status = "expired" if shop.consecutive_fails >= 2 else "renewing"
         shop.last_error_msg = reason or "客户端上报取数 401 会话失效"
+        # 与保活失败路径保持一致：上报失败后也要退避，避免守护线程立刻重试。
+        shop.next_renew_at = datetime.now() + timedelta(
+            seconds=_renewal_backoff_seconds(shop.consecutive_fails)
+        )
         session.flush()
 
         logger.warning(

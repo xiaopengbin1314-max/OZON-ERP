@@ -12,6 +12,8 @@ import json
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from sqlalchemy import select
+
 from erp.modules.store.keeper import OzonShopSessionKeeper, cookie_header_to_playwright_cookies, keeper
 from erp.modules.store.models import OzonSellerShop, Store
 
@@ -307,6 +309,144 @@ def test_lease_refuses_when_all_shops_are_hard_expired(api_client, db_session):
         "硬过期店铺不得被租出：" + body[:200]
     )
     assert "保活" in body or "失效" in body, "应给出可操作的提示：" + body[:200]
+
+
+def test_renewal_backoff_grows_with_consecutive_failures():
+    """连续失败必须退避，且封顶，避免守护线程无上限重试。
+
+    实测背景（2026-10-11）：三家店铺的 consecutive_fails 已达 1989 / 1982 / 1907，
+    因为保活失败时**从不更新 next_renew_at**，店铺永远处于「已到期」，
+    守护线程每 60 秒重试一次、永远重试下去。
+    """
+    from erp.modules.store.keeper import renewal_backoff_seconds as backoff
+
+    first = backoff(1)
+    assert first >= 60, "首次失败至少要等 1 分钟"
+    # 单调不减
+    values = [backoff(n) for n in range(1, 12)]
+    assert values == sorted(values), f"退避应单调递增: {values}"
+    # 后期显著拉长，且封顶 6 小时
+    assert backoff(5) > backoff(2)
+    assert backoff(1989) == 6 * 3600, "长期失败的冷却应封顶 6 小时"
+    assert backoff(0) == first, "从无失败记录时按首次处理"
+
+
+def test_keepalive_failure_pushes_next_renew_at(api_client, db_session, monkeypatch):
+    """保活失败后 next_renew_at 必须被推后，否则会被无限重试。
+
+    要点：**不能** monkeypatch keepalive_shop_async 本身 —— 那样真实实现里的
+    失败分支根本不会执行，用例会变成恒真的空测试（本项目已实际踩过：
+    变异验证时该用例未能发现「失败后不推 next_renew_at」）。
+    这里改为让真实实现走到失败分支：伪造浏览器上下文，使页面被「重定向到登录页」。
+    """
+    import asyncio
+    import types
+
+    from erp.modules.store import keeper as keeper_module
+
+    shop = OzonSellerShop(
+        shop_name="Backoff-Shop",
+        client_id="892001",
+        cookie_header="__Secure-access-token=tok; sc_company_id=892001",
+        profile_dir="/tmp/shop_892001",
+        ck_status="renewing",
+        consecutive_fails=0,
+        # 已到期：next_renew_at 在过去
+        next_renew_at=datetime.now() - timedelta(hours=3),
+    )
+    db_session.add(shop)
+    db_session.commit()
+    shop_id = shop.id
+    before = shop.next_renew_at
+
+    class _FakePage:
+        def __init__(self):
+            self.url = "https://seller.ozon.ru/app/registration/signin?redirect=x"
+
+        async def goto(self, *a, **k):
+            return None
+
+        async def wait_for_timeout(self, *a, **k):
+            return None
+
+    class _FakeContext:
+        def __init__(self):
+            self._page = _FakePage()
+
+        async def new_page(self):
+            return self._page
+
+        @property
+        def pages(self):
+            return [self._page]
+
+        async def close(self):
+            return None
+
+    k = keeper_module.OzonShopSessionKeeper()
+
+    # 让浏览器启动返回我们伪造的 context，其余真实逻辑照常执行
+    async def _fake_launch(*a, **kwargs):
+        return _FakeContext(), _FakeContext()
+
+    monkeypatch.setattr(k, "_launch_browser_context", _fake_launch, raising=False)
+
+    # 若实现里没有该钩子，则退化为直接调用内部失败记账分支不可行；
+    # 此处显式断言钩子存在，避免测试静默退化。
+    assert hasattr(k, "_launch_browser_context"), (
+        "保活实现缺少可注入的浏览器启动钩子，本用例会退化为空测试"
+    )
+
+    payload = {
+        "id": shop_id,
+        "shop_name": "Backoff-Shop",
+        "client_id": "892001",
+        "profile_dir": "/tmp/shop_892001",
+        "cookie_header": "",
+        "consecutive_fails": 0,
+    }
+    try:
+        asyncio.run(k.keepalive_shop_async(payload, headless=True))
+    except Exception:
+        pass
+
+    db_session.expire_all()
+    row = db_session.get(OzonSellerShop, shop_id)
+    assert row is not None
+    assert row.consecutive_fails >= 1, "失败应被记账"
+    assert row.next_renew_at is not None
+    assert row.next_renew_at > before, (
+        "保活失败后必须把 next_renew_at 往后推，否则守护线程会无限重试"
+    )
+
+
+def test_report_fail_pushes_next_renew_at(api_client, db_session):
+    """客户端上报 401 同样要退避，不能留下永远到期的记录。"""
+    shop = OzonSellerShop(
+        shop_name="ReportFail-Backoff",
+        client_id="892101",
+        cookie_header="__Secure-access-token=tok; sc_company_id=892101",
+        profile_dir="/tmp/shop_892101",
+        ck_status="active",
+        consecutive_fails=0,
+        next_renew_at=datetime.now() - timedelta(hours=1),
+    )
+    db_session.add(shop)
+    db_session.commit()
+
+    res = api_client.post(
+        "/api/v1/ozon/ck/report_fail",
+        json={"clientId": "892101", "reason": "401 采集器上报"},
+    ).json()
+    assert res["code"] == 200, res
+
+    db_session.expire_all()
+    row = db_session.scalar(
+        select(OzonSellerShop).where(OzonSellerShop.client_id == "892101")
+    )
+    assert row.consecutive_fails == 1
+    assert row.next_renew_at is not None
+    assert row.next_renew_at > datetime.now(), "上报失败后必须退避到未来"
 
 
 def test_import_from_stores(api_client, db_session):

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -48,6 +49,31 @@ from erp.modules.store import manifest as _store_manifest  # noqa: F401,E402
 from erp.modules.pricing import manifest as _pricing_manifest  # noqa: F401,E402
 
 
+def _modules_with_session_scope():
+    """所有在模块顶层 import 了 session_scope 的模块。
+
+    这些模块会自己开库会话，绕过 FastAPI 的 get_session 依赖覆盖。测试必须把
+    它们的 session_scope 也换掉，否则会直连真实 PostgreSQL 写入假数据。
+    """
+    from erp.core import database as core_database
+    from erp.modules.category import sync as category_sync
+    from erp.modules.publish import service as publish_service
+    from erp.modules.store import bootstrap as store_bootstrap
+    from erp.modules.store import keeper as store_keeper
+    from erp.modules.store import service as store_service
+    from erp.modules.store import switch_queue as store_switch_queue
+
+    return [
+        core_database,
+        category_sync,
+        publish_service,
+        store_bootstrap,
+        store_keeper,
+        store_service,
+        store_switch_queue,
+    ]
+
+
 @pytest.fixture()
 def api_env(tmp_path, monkeypatch):
     """内存 SQLite + 依赖覆盖的测试环境（仅单元测试，运行库仍是 PG）。
@@ -66,6 +92,28 @@ def api_env(tmp_path, monkeypatch):
 
     # 图片落盘目录指向临时目录，避免污染 data/gallery
     monkeypatch.setattr(media_service, "GALLERY_DIR", tmp_path)
+
+    # 把各模块直接调用的 session_scope 也指向内存库。
+    #
+    # 这些函数是「模块内自己开库会话」的入口，不走 FastAPI 的 get_session
+    # 依赖覆盖，因此默认会连真实 PostgreSQL：测试一旦调它们就会把假数据写进
+    # 运行库（已实际发生过一次——某个用例把 fixture 里的 sc_company_id
+    # 写进了生产库的 ozon_seller_shops）。这里统一重定向，从根上堵住。
+    @contextmanager
+    def _scoped_to_memory():
+        session = factory()
+        try:
+            yield session
+            session.commit()
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    for module in _modules_with_session_scope():
+        if hasattr(module, "session_scope"):
+            monkeypatch.setattr(module, "session_scope", _scoped_to_memory, raising=False)
 
     def override_get_session():
         session = factory()

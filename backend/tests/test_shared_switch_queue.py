@@ -483,6 +483,70 @@ def test_switch_times_out_without_claiming_success(monkeypatch):
             k._identity_sessions.pop(session_id, None)
 
 
+def test_switch_200_without_company_id_is_not_success(monkeypatch):
+    """HTTP 200 但响应没有 company_id 时，不得判为切换成功。
+
+    回归防护：原先条件是 `200 and (not served or served == target)`，
+    即 companyId 为空也放行 —— 等于「只要接口回 200 就算切过去了」，
+    与当初「URL 变了就算切店成功」是同一类谎报。Ozon 未回显 company_id
+    说明它没有确认这次身份绑定，必须报未确认。
+    """
+    k = OzonShopSessionKeeper()
+    session_id, target_id = 8451, 8452
+    try:
+        with k._identity_lock:
+            k._identity_sessions[session_id] = {
+                "running": True,
+                "shared": True,
+                "active_shop_id": session_id,
+                "active_client_id": "700001",
+            }
+        page = FakePage("https://seller.ozon.ru/app/products?company_id=700002")
+        # 200，但既无回显也无响应头 —— served 会是空串
+        monkeypatch.setattr(
+            k, "_probe_seller_api", lambda page, cid: {"status": 200, "companyId": ""}
+        )
+        monkeypatch.setattr(keeper_module.time, "monotonic", _fake_monotonic())
+        note = k._perform_shop_switch(page, session_id, target_id, "700002")
+
+        status = k.identity_browser_status(session_id)
+        assert status["verified"] is False, "200 且无 company_id 不得判成功"
+        assert status["verifiedClientId"] == ""
+        assert status["switchError"], "必须给出未确认原因"
+        assert "company_id" in status["switchError"]
+        assert "校验" not in note or "未确认" in note
+    finally:
+        with k._identity_lock:
+            k._identity_sessions.pop(session_id, None)
+
+
+def test_switch_200_with_matching_company_id_still_succeeds(monkeypatch):
+    """收紧判据后，正常路径（200 且 company_id 一致）不能误伤。"""
+    k = OzonShopSessionKeeper()
+    session_id, target_id = 8461, 8462
+    try:
+        with k._identity_lock:
+            k._identity_sessions[session_id] = {
+                "running": True,
+                "shared": True,
+                "active_shop_id": session_id,
+                "active_client_id": "700001",
+            }
+        page = FakePage("https://seller.ozon.ru/app/products?company_id=700002")
+        monkeypatch.setattr(
+            k, "_probe_seller_api",
+            lambda page, cid: {"status": 200, "companyId": " 700002 "},
+        )
+        note = k._perform_shop_switch(page, session_id, target_id, "700002")
+        status = k.identity_browser_status(session_id)
+        assert status["verified"] is True
+        assert status["verifiedClientId"] == "700002"
+        assert "校验" in note
+    finally:
+        with k._identity_lock:
+            k._identity_sessions.pop(session_id, None)
+
+
 def _fake_monotonic():
     """A monotonic clock that advances 20s per call so polling exits fast."""
     box = {"t": 0.0}

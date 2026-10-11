@@ -523,7 +523,7 @@ class OzonShopSessionKeeper:
             last = self._probe_seller_api(page, target_client_id)
             status = int(last.get("status") or 0)
             served = str(last.get("companyId") or "").strip()
-            if status == 200 and (not served or served == str(target_client_id).strip()):
+            if status == 200 and served and served == str(target_client_id).strip():
                 _mark(
                     active_shop_id=int(target_shop_id),
                     active_client_id=str(target_client_id),
@@ -551,6 +551,15 @@ class OzonShopSessionKeeper:
         served = str(last.get("companyId") or "").strip()
         if status == 200 and served and served != str(target_client_id).strip():
             detail = f"卖家接口返回的 company_id 是 {served}，与目标 {target_client_id} 不一致"
+        elif status == 200 and not served:
+            # HTTP 200 但响应里既没有回显 company_id 也没有 x-o3-company-id 头，
+            # 说明 Ozon 没有确认这次身份绑定。这种情况**不能**当作切换成功——
+            # 之前正是把「200 但无 companyId」判为成功，才出现「URL 变更即
+            # 视为切店完成」的谎报。宁可报未确认，也不给假阳性。
+            detail = (
+                f"卖家接口返回 200，但响应未包含 company_id，无法确认已绑定到 "
+                f"{target_client_id}（可能仍在原公司上下文）"
+            )
         elif status == 0:
             detail = f"未能在 30 秒内完成校验：{str(last.get('error') or '接口无响应')[:120]}"
         else:

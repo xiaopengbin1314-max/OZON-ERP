@@ -489,7 +489,9 @@ function batchItemStatusText(item: BatchSwitchItem): string {
     case 'skipped':
       return '已跳过'
     case 'failed':
-      return '失败'
+      // 把后端的失败原因带出来：只说「失败」无法定位，而切店失败的原因
+      // （会话失效 / company_id 不一致 / 200 但未回显 company_id）处置方式完全不同。
+      return item.message ? `失败：${item.message}` : '失败'
     default:
       return item.status
   }

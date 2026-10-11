@@ -123,6 +123,158 @@ def test_stop_and_reset_require_running_state(api_client, db_session):
 # ---------------------------------------------------------------------------
 
 
+def _bind_session_scope(monkeypatch, factory):
+    """把 keeper 的 session_scope 指向测试内存库。
+
+    ``_sync_identity_cookies`` 自己开 session_scope（默认连真实 PG），
+    测试里必须换成同一内存库，否则断言不到写入结果。
+    """
+    from contextlib import contextmanager
+
+    @contextmanager
+    def test_scope():
+        session = factory()
+        try:
+            yield session
+            session.commit()
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    monkeypatch.setattr(keeper_module, "session_scope", test_scope)
+
+
+def test_cookie_writeback_targets_active_shop_not_anchor(api_env, db_session, monkeypatch):
+    """多店共享会话下，CK 必须回写到「当前活动店铺」，不能写回锚定店铺。
+
+    这是多店 Cookie 回写验收的核心正确性：同一共享浏览器里切到 2 号店后，
+    抓到的 Cookie 属于 2 号店，若写回 1 号店就会造成两家店 CK 串号，
+    后续静默保活会用错账号的令牌。
+    """
+    _bind_session_scope(monkeypatch, api_env["factory"])
+    anchor = _make_shop(db_session, "AnchorShop", "783001", "same@example.com")
+    target = _make_shop(db_session, "TargetShop", "783002", "same@example.com")
+    anchor.cookie_header = "old-anchor-cookie"
+    target.cookie_header = "old-target-cookie"
+    db_session.commit()
+    anchor_id, target_id = anchor.id, target.id
+
+    k = OzonShopSessionKeeper()
+
+    class FakeContext:
+        def cookies(self, urls):
+            return [
+                {"name": "__Secure-access-token", "value": "fresh_token",
+                 "domain": "seller.ozon.ru"},
+                {"name": "sc_company_id", "value": "783002",
+                 "domain": "seller.ozon.ru"},
+            ]
+
+        def storage_state(self):
+            return {"cookies": []}
+
+    k._sync_identity_cookies(target_id, FakeContext())
+
+    with keeper_module.session_scope() as s:
+        refreshed_target = s.get(OzonSellerShop, target_id)
+        refreshed_anchor = s.get(OzonSellerShop, anchor_id)
+        assert "__Secure-access-token=fresh_token" in refreshed_target.cookie_header
+        assert refreshed_target.ck_status == "active"
+        # 锚定店铺必须原封不动，否则就是串号
+        assert refreshed_anchor.cookie_header == "old-anchor-cookie"
+
+
+def test_cookie_writeback_skips_shop_without_access_token(api_env, db_session, monkeypatch):
+    """抓不到有效 access token 时不得覆盖已有 CK（避免把好会话写成垃圾）。"""
+    _bind_session_scope(monkeypatch, api_env["factory"])
+    shop = _make_shop(db_session, "NoToken", "783003", "same@example.com")
+    shop.cookie_header = "__Secure-access-token=good_old_token"
+    db_session.commit()
+    shop_id = shop.id
+
+    k = OzonShopSessionKeeper()
+
+    class BadContext:
+        def cookies(self, urls):
+            return [{"name": "session_id", "value": "x", "domain": "seller.ozon.ru"}]
+
+    k._sync_identity_cookies(shop_id, BadContext())
+    with keeper_module.session_scope() as s:
+        refreshed = s.get(OzonSellerShop, shop_id)
+        assert refreshed.cookie_header == "__Secure-access-token=good_old_token"
+
+
+def test_sync_cookies_command_writes_to_active_shop(api_env, db_session, monkeypatch):
+    """走真实的 sync_cookies 命令处理器：CK 必须落到 active_shop_id，不能落到会话键。
+
+    这条才覆盖多店回写的实际执行路径（keeper 的浏览器命令循环），
+    上面的 _sync_identity_cookies 单测只验证单店写入本身。
+    """
+    _bind_session_scope(monkeypatch, api_env["factory"])
+    anchor = _make_shop(db_session, "CmdAnchor", "784001", "cmd@example.com")
+    target = _make_shop(db_session, "CmdTarget", "784002", "cmd@example.com")
+    anchor.cookie_header = "keep-anchor-cookie"
+    target.cookie_header = "keep-target-cookie"
+    db_session.commit()
+    anchor_id, target_id = anchor.id, target.id
+
+    k = OzonShopSessionKeeper()
+
+    class FakeContext:
+        def cookies(self, urls):
+            return [
+                {"name": "__Secure-access-token", "value": "cmd_token",
+                 "domain": "seller.ozon.ru"},
+            ]
+
+        def storage_state(self):
+            return {"cookies": []}
+
+    class FakePageWithContext:
+        url = "https://seller.ozon.ru/app/products"
+        context = FakeContext()
+
+        def evaluate(self, *_a, **_kw):
+            return {}
+
+        def goto(self, *_a, **_kw):
+            return None
+
+        def wait_for_timeout(self, _ms):
+            return None
+
+    try:
+        # 会话键是锚定店铺，但当前活动店铺已被切到 target
+        with k._identity_lock:
+            k._identity_sessions[anchor_id] = {
+                "running": True,
+                "shared": True,
+                "active_shop_id": target_id,
+                "active_client_id": "784002",
+                "cookie_sync_seq": 1,
+            }
+            k._identity_commands[anchor_id] = [
+                {"action": "sync_cookies", "seq": 1}
+            ]
+        k._process_identity_commands(anchor_id, FakePageWithContext())
+
+        with keeper_module.session_scope() as s:
+            refreshed_target = s.get(OzonSellerShop, target_id)
+            refreshed_anchor = s.get(OzonSellerShop, anchor_id)
+        assert "__Secure-access-token=cmd_token" in refreshed_target.cookie_header, \
+            "CK 应写入当前活动店铺"
+        assert refreshed_anchor.cookie_header == "keep-anchor-cookie", \
+            "锚定店铺的 CK 不得被覆盖（否则是串号）"
+        with k._identity_lock:
+            assert k._identity_sessions[anchor_id]["cookie_sync_ok"] is True
+    finally:
+        with k._identity_lock:
+            k._identity_sessions.pop(anchor_id, None)
+            k._identity_commands.pop(anchor_id, None)
+
+
 def test_switch_requires_matching_company_id(monkeypatch):
     """卖家接口 200 但 company_id 不是目标店铺时，不得判定切换成功。"""
     k = OzonShopSessionKeeper()

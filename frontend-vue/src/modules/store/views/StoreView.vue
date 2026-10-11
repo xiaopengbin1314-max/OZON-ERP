@@ -96,6 +96,10 @@ interface IdentityBrowserState {
   currentClientId?: string
   verifiedClientId?: string
   switchError?: string
+  // CK 写回结果：卖家接口 200 只代表会话在线，不代表 CK 已落库。
+  // 'skipped' 时 cookieWriteReason 说明被归属守卫拒绝的具体原因。
+  cookieWrite?: string
+  cookieWriteReason?: string
 }
 const identityBrowserStatus = ref<Record<number, IdentityBrowserState>>({})
 const sharedIdentityAnchorId = ref<number | null>(null)
@@ -1269,6 +1273,13 @@ onMounted(load)
                 <span v-else class="muted-cell">未打开</span>
                  <div v-if="statusForShop(shop)?.message" class="error-tip" :title="statusForShop(shop)?.message">
                    {{ statusForShop(shop)?.message }}
+                </div>
+                <div
+                  v-if="statusForShop(shop)?.cookieWrite === 'skipped'"
+                  class="error-tip"
+                  :title="statusForShop(shop)?.cookieWriteReason || ''"
+                >
+                  ⚠️ CK 未写回数据库：{{ statusForShop(shop)?.cookieWriteReason || '归属校验未通过' }}
                 </div>
               </td>
               <td><span class="profile-dir-cell" :title="shop.profileDir">{{ shop.profileDir }}</span></td>

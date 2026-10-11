@@ -372,6 +372,124 @@ def test_cookie_writeback_refuses_ck_from_another_company(api_env, db_session, m
             "公司不匹配的 Cookie 必须被拒绝，否则会造成店铺间 CK 串号"
 
 
+def test_cookie_writeback_reports_skip_reason_when_company_mismatch(
+    api_env, db_session, monkeypatch
+) -> None:
+    """被守卫拒绝时必须返回可读原因，不能只写日志、对外毫无痕迹。
+
+    回归防护：_sync_identity_cookies 原先返回 None 并只打一行 warning，
+    调用方无法区分「已写入」与「被拒绝」。于是一家 CK 永远写不回去的店铺
+    （例如浏览器上下文缺 sc_company_id）在界面上和正常店铺完全相同。
+    """
+    _bind_session_scope(monkeypatch, api_env["factory"])
+    shop = _make_shop(db_session, "SkipReasonShop", "785101", "sr@example.com")
+    shop.cookie_header = "__Secure-access-token=original; sc_company_id=785101"
+    db_session.commit()
+    shop_id = shop.id
+
+    class OtherCompanyContext:
+        def cookies(self, urls):
+            return [
+                {"name": "__Secure-access-token", "value": "other_token",
+                 "domain": "seller.ozon.ru"},
+                {"name": "sc_company_id", "value": "888888", "domain": "seller.ozon.ru"},
+            ]
+
+        def storage_state(self):
+            return {"cookies": []}
+
+    result = OzonShopSessionKeeper()._sync_identity_cookies(shop_id, OtherCompanyContext())
+    assert result["written"] is False
+    assert "888888" in result["reason"], "原因里要能看出是哪个公司，便于排查"
+    assert result["served_company"] == "888888"
+
+
+def test_cookie_writeback_reports_skip_when_sc_company_id_missing(
+    api_env, db_session, monkeypatch
+) -> None:
+    """上下文缺 sc_company_id 时必须如实报「无法确认归属」，而不是静默跳过。
+
+    实测背景：本机 24 家店里 AI-1 的 CK 是事故恢复时重建的（源 profile 本身
+    就没有 sc_company_id）。若守卫在缺字段时静默 return，这家店会永远写不回
+    新 CK，且没有任何界面线索。
+    """
+    _bind_session_scope(monkeypatch, api_env["factory"])
+    shop = _make_shop(db_session, "NoCompanyIdShop", "785201", "nc@example.com")
+    shop.cookie_header = "__Secure-access-token=original; sc_company_id=785201"
+    db_session.commit()
+    shop_id = shop.id
+
+    class NoCompanyIdContext:
+        def cookies(self, urls):
+            # 有 token，但没有 sc_company_id
+            return [
+                {"name": "__Secure-access-token", "value": "tok",
+                 "domain": "seller.ozon.ru"},
+            ]
+
+        def storage_state(self):
+            return {"cookies": []}
+
+    result = OzonShopSessionKeeper()._sync_identity_cookies(shop_id, NoCompanyIdContext())
+    assert result["written"] is False
+    assert result["reason"], "必须给出跳过原因"
+    assert "归属" in result["reason"] or "sc_company_id" in result["reason"]
+
+    # 原有 CK 不能被破坏
+    with keeper_module.session_scope() as s:
+        assert s.get(OzonSellerShop, shop_id).cookie_header == (
+            "__Secure-access-token=original; sc_company_id=785201"
+        )
+
+
+def test_cookie_writeback_returns_written_on_success(api_env, db_session, monkeypatch) -> None:
+    """归属正确时应返回 written=True，确认成功路径没被改动误伤。"""
+    _bind_session_scope(monkeypatch, api_env["factory"])
+    shop = _make_shop(db_session, "GoodWriteShop", "785301", "gw@example.com")
+    shop.cookie_header = "__Secure-access-token=old; sc_company_id=785301"
+    db_session.commit()
+    shop_id = shop.id
+
+    class GoodContext:
+        def cookies(self, urls):
+            return [
+                {"name": "__Secure-access-token", "value": "fresh_token",
+                 "domain": "seller.ozon.ru"},
+                {"name": "sc_company_id", "value": "785301", "domain": "seller.ozon.ru"},
+            ]
+
+        def storage_state(self):
+            return {"cookies": []}
+
+    result = OzonShopSessionKeeper()._sync_identity_cookies(shop_id, GoodContext())
+    assert result["written"] is True
+    assert result["reason"] == ""
+    assert result["served_company"] == "785301"
+
+    with keeper_module.session_scope() as s:
+        row = s.get(OzonSellerShop, shop_id)
+        assert "fresh_token" in row.cookie_header
+        assert row.ck_status == "active"
+
+
+def test_identity_status_exposes_cookie_write_outcome(
+    api_env, db_session, monkeypatch
+) -> None:
+    """浏览器状态接口要暴露 CK 写回结果，避免「登录成功」被误读为「CK 已保存」。"""
+    keeper = OzonShopSessionKeeper()
+    with keeper._identity_lock:
+        keeper._identity_sessions[4242] = {
+            "running": True,
+            "verified": True,
+            "need_login": False,
+            "cookie_write": "skipped",
+            "cookie_write_reason": "无法确认归属（sc_company_id=缺失, client_id=5883543）",
+        }
+    status = keeper.identity_browser_status(4242)
+    assert status["cookieWrite"] == "skipped"
+    assert "sc_company_id" in status["cookieWriteReason"]
+
+
 def test_sync_cookies_command_reports_failure_when_ownership_rejected(
     api_env, db_session, monkeypatch
 ):

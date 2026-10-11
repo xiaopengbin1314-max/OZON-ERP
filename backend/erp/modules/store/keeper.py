@@ -146,6 +146,10 @@ class OzonShopSessionKeeper:
                 # string is caller-supplied and proves nothing on its own.
                 "verifiedClientId": state.get("verified_client_id") or "",
                 "switchError": state.get("switch_error") or "",
+                # CK 写回结果：卖家接口 200 只代表会话在线，不代表 CK 落库成功。
+                # 「skipped」时 cookieWriteReason 会说明被守卫拒绝的具体原因。
+                "cookieWrite": state.get("cookie_write") or "",
+                "cookieWriteReason": state.get("cookie_write_reason") or "",
             }
 
     def _screenshot_path(self, shop_id: int) -> str:
@@ -1045,10 +1049,17 @@ class OzonShopSessionKeeper:
                                 )
                         if status == 200:
                             # 在线：实时抓取并写回 CK（不必等 75 分钟保活）
-                            self._sync_identity_cookies(active_shop_id, context)
+                            sync = self._sync_identity_cookies(active_shop_id, context)
                             with self._identity_lock:
-                                if shop_id in self._identity_sessions:
-                                    self._identity_sessions[shop_id]["verified"] = True
+                                state = self._identity_sessions.get(shop_id)
+                                if state:
+                                    state["verified"] = True
+                                    # 写回被守卫拒绝时必须如实记录：接口 200 只说明
+                                    # 会话在线，不代表 CK 真的落库了。
+                                    state["cookie_write"] = (
+                                        "written" if sync.get("written") else "skipped"
+                                    )
+                                    state["cookie_write_reason"] = sync.get("reason") or ""
                             verified = True
                         elif status in (401, 403) and not on_login:
                             # 暴露的接口判定掉线，提示走登录
@@ -1145,7 +1156,7 @@ class OzonShopSessionKeeper:
                         with session_scope() as session:
                             row = session.get(OzonSellerShop, active_shop_id)
                             before = (row.cookie_header or "") if row else ""
-                        self._sync_identity_cookies(active_shop_id, page.context)
+                        sync_result = self._sync_identity_cookies(active_shop_id, page.context)
                         with session_scope() as session:
                             row = session.get(OzonSellerShop, active_shop_id)
                             after = (row.cookie_header or "") if row else ""
@@ -1157,13 +1168,20 @@ class OzonShopSessionKeeper:
                         if ok:
                             note = f"已回写店铺 {active_shop_id} 的 Cookie（内容已更新）"
                         elif after and "__Secure-access-token" in after:
-                            # 内容没变：多半是归属校验拒绝了这批 Cookie
+                            # 内容没变：多半是归属校验拒绝了这批 Cookie。
+                            # 优先使用守卫给出的权威原因，而不是靠前后对比猜测。
+                            reason = str(sync_result.get("reason") or "").strip()
                             note = (
                                 f"店铺 {active_shop_id} 的 Cookie 未被更新"
-                                "（可能当前浏览器不在该公司下，已拒绝写回以免串号）"
+                                + (f"：{reason}" if reason
+                                   else "（可能当前浏览器不在该公司下，已拒绝写回以免串号）")
                             )
                         else:
-                            note = f"店铺 {active_shop_id} 的 Cookie 回写未取得有效 access token"
+                            reason = str(sync_result.get("reason") or "").strip()
+                            note = (
+                                f"店铺 {active_shop_id} 的 Cookie 回写未取得有效 access token"
+                                + (f"：{reason}" if reason else "")
+                            )
                     except Exception as exc:  # noqa: BLE001
                         note = f"Cookie 回写异常：{type(exc).__name__}: {str(exc)[:140]}"
                     with self._identity_lock:
@@ -1279,13 +1297,23 @@ class OzonShopSessionKeeper:
                     state["seller_api_status"] = status
                     state["last_checked_at"] = datetime.now().isoformat(timespec="seconds")
             if status == 200:
-                self._sync_identity_cookies(shop_id, page.context)
+                sync = self._sync_identity_cookies(shop_id, page.context)
                 with self._identity_lock:
                     state = self._identity_sessions.get(shop_id)
                     if state:
                         state["verified"] = True
                         state["need_login"] = False
-                        state["message"] = "登录成功：已刷新会话并把最新 CK 回传数据库。"
+                        state["cookie_write"] = "written" if sync.get("written") else "skipped"
+                        state["cookie_write_reason"] = sync.get("reason") or ""
+                        # 登陆成功 ≠ CK 已落库：写回可能被归属守卫拒绝，
+                        # 必须如实区分，否则用户以为已经保存好了。
+                        if sync.get("written"):
+                            state["message"] = "登录成功：已刷新会话并把最新 CK 回传数据库。"
+                        else:
+                            state["message"] = (
+                                "登录成功，但 CK 未写回数据库："
+                                f"{sync.get('reason') or '归属校验未通过'}"
+                            )
                 self._last_finalize_ok = True
         except Exception as exc:  # noqa: BLE001
             logger.warning("[OzonKeeper] 登录收尾抓取 CK 异常: %s", exc)
@@ -1363,34 +1391,44 @@ class OzonShopSessionKeeper:
             time.sleep(0.2)
         return False
 
-    def _sync_identity_cookies(self, shop_id: int, context: Any) -> None:
+    def _sync_identity_cookies(self, shop_id: int, context: Any) -> dict[str, Any]:
         """在线时实时抓取 5 域全量 Cookie 并写回数据库。
 
         写回前必须确认这批 Cookie 确实属于 ``shop_id``：共享账号下所有店铺共用
         一个浏览器，若切店未真正生效（或被重定向回登录页），上下文里仍是上一家
         公司的 Cookie。无条件写回会把 B 店令牌存进 A 店，而错误直到很久以后的
         保活环节（``cookie_header_to_playwright_cookies`` 校验 ``sc_company_id``）
-        才暴露，根因极难定位。这里提前拦截，返回 False 表示未写入。
+        才暴露，根因极难定位。这里提前拦截。
+
+        返回 ``{"written": bool, "reason": str, ...}``：**跳过写回也是一种结果**，
+        必须让调用方能区分「已写入」与「被守卫拒绝」。此前该函数返回 None、
+        只写一行日志，于是一家 CK 永远写不回去的店铺（例如缺 ``sc_company_id``）
+        在界面上和正常店铺没有区别，问题要等到很久以后才暴露。
         """
+        def _skip(reason: str, **extra: Any) -> dict[str, Any]:
+            logger.warning("[OzonKeeper] 店铺 %s 跳过 CK 写回：%s", shop_id, reason)
+            return {"written": False, "reason": reason, **extra}
+
         try:
             cookies = context.cookies([
                 "https://ozon.ru/", "https://ozone.ru/",
                 "https://seller.ozon.ru/", "https://sso.ozon.ru/",
             ])
-        except Exception:
-            return
+        except Exception as exc:  # noqa: BLE001
+            return _skip(f"读取浏览器 Cookie 失败：{type(exc).__name__}: {str(exc)[:120]}")
+
         cookie_header = "; ".join(
             f"{item['name']}={item['value']}" for item in cookies
             if item.get("name") and "ozon" in str(item.get("domain") or "").lower()
         )
         if "__Secure-access-token" not in cookie_header:
-            return
+            return _skip("上下文里没有 __Secure-access-token，登录态不成立")
 
         # 归属校验：Cookie 的公司标识必须与目标店铺一致，否则宁可丢弃
         with session_scope() as session:
             row = session.get(OzonSellerShop, shop_id)
             if row is None:
-                return
+                return _skip(f"店铺 {shop_id} 不存在")
             expected_client_id = str(row.client_id or "").strip()
         served_company = next(
             (
@@ -1402,17 +1440,18 @@ class OzonShopSessionKeeper:
         )
         if not served_company or not expected_client_id:
             # 缺少任一侧标识时无法证明归属，保守起见不覆盖已有 CK
-            logger.warning(
-                "[OzonKeeper] 店铺 %s 的 Cookie 归属无法确认（sc_company_id=%r, client_id=%r），跳过写回",
-                shop_id, served_company, expected_client_id,
+            return _skip(
+                "无法确认归属"
+                f"（sc_company_id={served_company or '缺失'}, client_id={expected_client_id or '缺失'}）",
+                served_company=served_company,
+                expected_client_id=expected_client_id,
             )
-            return
         if served_company != expected_client_id:
-            logger.warning(
-                "[OzonKeeper] 店铺 %s 的 Cookie 属于公司 %s（期望 %s），拒绝写回以免串号",
-                shop_id, served_company, expected_client_id,
+            return _skip(
+                f"Cookie 属于公司 {served_company}，与目标 {expected_client_id} 不一致，拒绝串号",
+                served_company=served_company,
+                expected_client_id=expected_client_id,
             )
-            return
 
         now = datetime.now()
         try:
@@ -1421,15 +1460,22 @@ class OzonShopSessionKeeper:
             storage_state = None
         with session_scope() as session:
             row = session.get(OzonSellerShop, shop_id)
-            if row:
-                row.cookie_header = cookie_header
-                if storage_state:
-                    row.storage_state_json = storage_state
-                row.ck_status = "active"
-                row.consecutive_fails = 0
-                row.last_keepalive_at = now
-                row.next_renew_at = now + timedelta(minutes=75)
-                row.last_error_msg = None
+            if row is None:
+                return _skip(f"写回时店铺 {shop_id} 已不存在")
+            row.cookie_header = cookie_header
+            if storage_state:
+                row.storage_state_json = storage_state
+            row.ck_status = "active"
+            row.consecutive_fails = 0
+            row.last_keepalive_at = now
+            row.next_renew_at = now + timedelta(minutes=75)
+            row.last_error_msg = None
+        return {
+            "written": True,
+            "reason": "",
+            "served_company": served_company,
+            "cookie_len": len(cookie_header),
+        }
 
     async def keepalive_shop_async(
         self,

@@ -131,21 +131,113 @@ def _pickup_json(url: str) -> dict[str, Any]:
         raise MailCodeError(f"取件接口返回非 JSON：{str(exc)[:160]}") from exc
 
 
-def _pickup_latest_code(config: dict[str, Any]) -> dict[str, Any]:
-    """从取件链接接口读取最新验证码（接口已提取好 codes 数组）。"""
+# 验证码邮件与业务通知邮件的区分依据。
+#
+# 实测（2026-10-11）：统一接码邮箱里绝大多数是「新订单通知」「[FBS]您的商品已售罄」
+# 这类业务邮件，而取件接口对**任何**邮件都会跑一遍通用正则，于是订单号、金额等
+# 数字串都会被塞进 codes 数组。旧实现直接取「第一封有 codes 的邮件」，结果：
+#   - 返回了一封 15 小时前的「新订单通知」里的数字当验证码；
+#   - 提交后页面报 code-input-not-found（因为根本没到验证码步骤）。
+# 所以必须按「发件人 + 主题 + 时间」三重过滤，只认真正的登录验证码邮件。
+VERIFICATION_SENDER_HINTS = ("mailer@sender.ozon.ru", "noreply", "no-reply", "verify")
+# 主题需命中其一（小写子串匹配）。Ozon 的登录验证码邮件主题为
+# 「Подтвердите вход в Ozon」/「Ozon 登录确认」等。
+VERIFICATION_SUBJECT_HINTS = (
+    "код",
+    "подтверд",
+    "登录",
+    "验证码",
+    "verification",
+    "verify",
+    "confirm",
+)
+# 业务通知类邮件的主题，出现即排除（即使发件人是 ozon 域名）。
+NON_VERIFICATION_SUBJECT_HINTS = (
+    "新订单",
+    "商品已售罄",
+    "无法订购",
+    "订单通知",
+    "заказ",
+    "прода",
+    "order",
+)
+
+
+def _parse_mail_time(raw: Any) -> datetime | None:
+    """解析取件接口返回的邮件时间；无法解析时返回 None（视为未知时效）。"""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text[: len(fmt) + 4].strip(), fmt)
+        except ValueError:
+            continue
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
+def _is_verification_mail(mail: dict[str, Any]) -> bool:
+    """判断一封邮件是否为 Ozon 登录验证码邮件。
+
+    刻意保守：宁可过滤掉可疑邮件（返回未找到，让用户手动填），也不要把订单号
+    当成验证码提交 —— 后者会把真实且有效的验证码一起浪费掉。
+    """
+    subject = str(mail.get("subject") or "").lower()
+    sender = str(mail.get("from") or "").lower()
+
+    if any(hint in subject for hint in NON_VERIFICATION_SUBJECT_HINTS):
+        return False
+    if not any(hint in subject for hint in VERIFICATION_SUBJECT_HINTS):
+        return False
+    # 发件人需落在 Ozon 域内（或命中显式提示），避免第三方邮件混入
+    if "ozon" not in sender and not any(h in sender for h in VERIFICATION_SENDER_HINTS):
+        return False
+    return True
+
+
+def _pickup_latest_code(
+    config: dict[str, Any], since_seconds: int | None = None
+) -> dict[str, Any]:
+    """从取件链接接口读取最新验证码（接口已提取好 codes 数组）。
+
+    只返回**登录验证码邮件**里的数字，并按 ``since_seconds`` 过滤过期邮件；
+    找不到合格邮件时返回空 dict（调用方据此报「未取到验证码」而不是拿旧号码凑数）。
+    """
     data = _pickup_json(str(config.get("pickup_url") or ""))
     if data.get("error"):
         raise MailCodeError(str(data["error"]))
     mails = data.get("mails") or []
+
+    cutoff: datetime | None = None
+    if since_seconds:
+        cutoff = datetime.now() - timedelta(seconds=max(0, int(since_seconds)))
+
+    # 取件接口通常已按时间倒序；这里仍显式排序，避免依赖接口顺序。
+    parsed: list[tuple[datetime | None, dict[str, Any]]] = []
     for mail in mails:
+        if not isinstance(mail, dict):
+            continue
+        parsed.append((_parse_mail_time(mail.get("time")), mail))
+    parsed.sort(key=lambda item: item[0] or datetime.min, reverse=True)
+
+    for sent_at, mail in parsed:
+        if not _is_verification_mail(mail):
+            continue
+        if cutoff is not None and sent_at is not None and sent_at < cutoff:
+            # 已超出时效窗口：很可能已被使用或失效，不再返回
+            continue
         codes = mail.get("codes") or []
-        if codes:
-            return {
-                "code": str(codes[0]),
-                "from": mail.get("from") or "",
-                "subject": mail.get("subject") or "",
-                "date": mail.get("time") or "",
-            }
+        if not codes:
+            continue
+        return {
+            "code": str(codes[0]),
+            "from": mail.get("from") or "",
+            "subject": mail.get("subject") or "",
+            "date": mail.get("time") or "",
+        }
     return {}
 
 
@@ -293,7 +385,9 @@ def _scan_mailbox(config: dict[str, Any], since_seconds: int, max_messages: int 
 
 def _fetch_once(config: dict[str, Any], since_seconds: int) -> dict[str, Any]:
     if str(config.get("mode") or "pickup") == "pickup":
-        return _pickup_latest_code(config)
+        # pickup 模式同样要遵守时效窗口：旧实现忽略 since_seconds，
+        # 会把几天前的邮件（含订单号等无关数字）当成验证码返回。
+        return _pickup_latest_code(config, since_seconds=since_seconds)
     return _scan_mailbox(config, since_seconds=since_seconds)
 
 

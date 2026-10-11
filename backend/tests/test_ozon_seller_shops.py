@@ -655,6 +655,101 @@ def test_mail_code_config_masks_and_encrypts_password(api_client, monkeypatch, t
     assert cfg["password"] == "******"
 
 
+def test_pickup_code_rejects_business_notification_mail(monkeypatch):
+    """取件接口里第一封带数字的邮件若是业务通知，绝不能当验证码返回。
+
+    实测事故（2026-10-11）：统一接码邮箱里绝大多数是「新订单通知」「商品已售罄」，
+    取件接口对任何邮件都跑通用正则，订单号因此进了 codes 数组。旧实现直接取
+    「第一封有 codes 的邮件」，返回了一个 15 小时前的订单号当验证码，提交后
+    页面报 code-input-not-found —— 而且会浪费掉真正有效的验证码。
+    """
+    from erp.modules.store import mail_code
+
+    not_verification = {
+        "from": "marketplace@seller.ozon.ru",
+        "subject": "新订单通知",
+        "codes": ["13395835", "1709"],
+        "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    monkeypatch.setattr(
+        mail_code, "_pickup_json", lambda url: {"mails": [not_verification]}
+    )
+    result = mail_code._pickup_latest_code({"pickup_url": "http://x"}, since_seconds=300)
+    assert result == {}, "业务通知邮件不得被当成验证码"
+
+
+def test_pickup_code_returns_genuine_verification_mail(monkeypatch):
+    """真正的登录验证码邮件必须能取到（确认过滤没有过严）。"""
+    from erp.modules.store import mail_code
+
+    genuine = {
+        "from": "mailer@sender.ozon.ru",
+        "subject": "Подтвердите вход в Ozon",
+        "codes": ["505380", "123112"],
+        "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    monkeypatch.setattr(mail_code, "_pickup_json", lambda url: {"mails": [genuine]})
+    result = mail_code._pickup_latest_code({"pickup_url": "http://x"}, since_seconds=300)
+    assert result["code"] == "505380"
+    assert result["subject"] == "Подтвердите вход в Ozon"
+
+
+def test_pickup_code_skips_stale_verification_mail(monkeypatch):
+    """超出时效窗口的验证码邮件应被丢弃，而不是拿来凑数。"""
+    from erp.modules.store import mail_code
+
+    stale = {
+        "from": "mailer@sender.ozon.ru",
+        "subject": "Подтвердите вход в Ozon",
+        "codes": ["505380"],
+        "time": (datetime.now() - timedelta(hours=15)).strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    monkeypatch.setattr(mail_code, "_pickup_json", lambda url: {"mails": [stale]})
+    assert mail_code._pickup_latest_code({"pickup_url": "http://x"}, since_seconds=300) == {}
+
+
+def test_pickup_code_prefers_newest_verification_mail(monkeypatch):
+    """多封候选时取最新的一封，不受接口返回顺序影响。"""
+    from erp.modules.store import mail_code
+
+    now = datetime.now()
+    older = {
+        "from": "mailer@sender.ozon.ru",
+        "subject": "Ozon 登录确认",
+        "codes": ["111111"],
+        "time": (now - timedelta(minutes=4)).strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    newer = {
+        "from": "mailer@sender.ozon.ru",
+        "subject": "Ozon 登录确认",
+        "codes": ["222222"],
+        "time": (now - timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    # 故意把旧的放在前面，验证实现会自行按时间排序
+    monkeypatch.setattr(mail_code, "_pickup_json", lambda url: {"mails": [older, newer]})
+    assert mail_code._pickup_latest_code({"pickup_url": "http://x"}, since_seconds=300)["code"] == "222222"
+
+
+def test_pickup_mode_honours_since_seconds(monkeypatch):
+    """pickup 模式也必须遵守时效窗口。
+
+    回归防护：旧实现 `_fetch_once` 在 pickup 分支直接调
+    `_pickup_latest_code(config)`，**完全忽略** since_seconds，
+    因此「只看最近 5 分钟」的语义在默认模式下根本不生效。
+    """
+    from erp.modules.store import mail_code
+
+    stale = {
+        "from": "mailer@sender.ozon.ru",
+        "subject": "Ozon 登录确认",
+        "codes": ["333333"],
+        "time": (datetime.now() - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    monkeypatch.setattr(mail_code, "_pickup_json", lambda url: {"mails": [stale]})
+    cfg = {"mode": "pickup", "pickup_url": "http://x"}
+    assert mail_code._fetch_once(cfg, since_seconds=300) == {}
+
+
 def test_mail_code_pickup_mode(api_client, monkeypatch, tmp_path):
     """取件链接模式：从 HTTP 接口读取已提取好的验证码。"""
     from erp.modules.store import mail_code
@@ -673,9 +768,12 @@ def test_mail_code_pickup_mode(api_client, monkeypatch, tmp_path):
         "email": "ozon@example.com",
         "count": 2,
         "mails": [
+            # 时间需为「刚刚」：取件模式现在会按时效窗口过滤（默认 300 秒），
+            # 固定写死的历史时间会被正确判为过期。
             {"subject": "Ozon 登录验证码", "from": "no-reply@ozon.ru",
-             "time": "2026-10-09 10:00:00", "codes": ["512749"]},
-            {"subject": "其他", "from": "x@y.z", "time": "2026-10-09 09:00:00", "codes": []},
+             "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "codes": ["512749"]},
+            {"subject": "其他", "from": "x@y.z",
+             "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "codes": []},
         ],
     }
 

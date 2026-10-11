@@ -330,6 +330,77 @@ class OzonShopSessionKeeper:
         """直接打开商品页：在会话在线时不触发登录跳转，掉线才会跳 signin。"""
         return f"https://seller.ozon.ru/app/products?company_id={client_id}"
 
+    def _dump_switch_mechanism(self, page: Any) -> dict[str, Any]:
+        """Capture evidence about how Ozon exposes company switching.
+
+        The handoff doc lists "real switch DOM/API not confirmed" as an open item
+        and there is no authoritative spec available offline.  Rather than guess
+        at selectors, this probes the live page for the two things that matter:
+
+        1. which companies the account actually has (so we can validate the
+           target Client ID is reachable at all), and
+        2. how the UI performs the switch (candidate endpoints + switcher DOM),
+
+        and stores the raw result for a human to read after a live run.
+        """
+        evidence: dict[str, Any] = {}
+        try:
+            evidence["url"] = str(getattr(page, "url", "") or "")
+        except Exception:
+            evidence["url"] = ""
+
+        # 1) Company list: the authoritative set of companies behind this login.
+        for endpoint in ("/api/v1/companies", "/api/v1/company/list", "/api/v1/companies/list"):
+            try:
+                result = page.evaluate(
+                    """async (path) => {
+                      try {
+                        const r = await fetch(path, {credentials:'include',
+                          headers:{'x-o3-language':'zh-Hans'}});
+                        let body = null;
+                        try { body = await r.json(); } catch(e) { body = null; }
+                        return {status:r.status, body:body};
+                      } catch(e) { return {status:0, error:String(e)}; }
+                    }""",
+                    endpoint,
+                )
+                evidence.setdefault("companyEndpoints", {})[endpoint] = result
+            except Exception as exc:  # noqa: BLE001
+                evidence.setdefault("companyEndpoints", {})[endpoint] = {
+                    "status": 0, "error": f"{type(exc).__name__}"
+                }
+
+        # 2) Switcher DOM + in-page company state.
+        try:
+            evidence["dom"] = page.evaluate("""() => {
+              const pick = (el) => ({
+                tag: el.tagName,
+                text: (el.innerText || el.textContent || '').trim().slice(0, 60),
+                cls: (el.className || '').toString().slice(0, 80),
+                testid: el.getAttribute('data-testid') || '',
+                aria: el.getAttribute('aria-label') || '',
+              });
+              const switchers = Array.from(document.querySelectorAll(
+                '[data-testid*="compan" i],[data-testid*="switch" i],' +
+                '[class*="compan" i],[class*="switch" i],[aria-label*="compan" i]'
+              )).slice(0, 15).map(pick);
+              const buttons = Array.from(document.querySelectorAll('button'))
+                .slice(0, 40).map(pick);
+              return {
+                title: document.title,
+                switchers: switchers,
+                buttonSample: buttons,
+                cookieCompanyId: (document.cookie.match(/sc_company_id=([^;]+)/) || [])[1] || '',
+                localStorageCompany: Object.keys(localStorage)
+                  .filter(k => /compan/i.test(k)).slice(0, 10)
+                  .map(k => [k, String(localStorage.getItem(k)).slice(0, 120)]),
+              };
+            }""")
+        except Exception as exc:  # noqa: BLE001
+            evidence["dom"] = {"error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+
+        return evidence
+
     def _probe_seller_api(self, page: Any, client_id: str) -> dict[str, Any]:
         """Call the seller search API in-page and report what Ozon actually served.
 
@@ -1062,6 +1133,13 @@ class OzonShopSessionKeeper:
                         state = self._identity_sessions.get(shop_id)
                         if state is not None and int(state.get("cookie_sync_seq") or 0) == seq:
                             state["cookie_sync_ok"] = ok
+                elif action == "dump_switch_mechanism":
+                    evidence = self._dump_switch_mechanism(page)
+                    with self._identity_lock:
+                        state = self._identity_sessions.get(shop_id)
+                        if state is not None:
+                            state["switch_mechanism"] = evidence
+                    note = "已采样店铺切换机制（公司列表接口 / 切换器 DOM / Cookie 公司标识）"
                 elif action == "close_browser":
                     # Setting auto_close makes the main loop exit on its next
                     # tick and run the teardown path in _run_identity_browser.
@@ -1189,6 +1267,21 @@ class OzonShopSessionKeeper:
                 page.context.close()
             except Exception:
                 pass
+
+    def dump_shared_switch_mechanism(self, shop_id: int) -> dict[str, Any]:
+        """Ask the browser thread to sample how Ozon performs company switching."""
+        try:
+            self._queue_identity_command(shop_id, {"action": "dump_switch_mechanism"})
+        except ValueError as exc:
+            return {"ok": False, "reason": str(exc)}
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            with self._identity_lock:
+                state = self._identity_sessions.get(shop_id) or {}
+                if state.get("switch_mechanism"):
+                    return {"ok": True, "mechanism": state["switch_mechanism"]}
+            time.sleep(0.3)
+        return {"ok": False, "reason": "采样超时：浏览器线程可能在忙或页面未就绪"}
 
     def close_shared_identity_browser(self, session_id: int) -> dict[str, Any]:
         """Request the browser loop to close and release the shared profile.

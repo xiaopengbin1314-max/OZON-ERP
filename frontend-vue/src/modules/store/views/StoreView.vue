@@ -427,6 +427,29 @@ async function saveSharedEmail() {
   }
 }
 
+// -- 真实切换机制采样（实机排查用）-----------------------------------------
+
+const switchMechanism = ref<Record<string, unknown> | null>(null)
+const showSwitchMechanism = ref(false)
+const switchMechanismLoading = ref(false)
+
+async function dumpSwitchMechanism(shop: SellerShopItem) {
+  const anchorId = sharedIdentityAnchorId.value || shop.id
+  switchMechanismLoading.value = true
+  try {
+    const res = await http.post<{ ok: boolean; mechanism: Record<string, unknown> }>(
+      `/api/v1/ozon/ck/shops/${anchorId}/shared-identity-dump-switch`,
+    )
+    switchMechanism.value = res.data.mechanism
+    showSwitchMechanism.value = true
+    toast('已采样真实切换机制，请把结果反馈给开发以便适配', 'success')
+  } catch (err) {
+    toast((err as Error).message, 'error')
+  } finally {
+    switchMechanismLoading.value = false
+  }
+}
+
 function batchItemStatusText(item: BatchSwitchItem): string {
   switch (item.status) {
     case 'pending':
@@ -1242,6 +1265,14 @@ onMounted(load)
                    >
                      设置登录邮箱
                    </button>
+                   <button
+                     v-if="shop.id === sharedIdentityAnchorId && statusForShop(shop)?.shared"
+                     class="action-link"
+                     :disabled="switchMechanismLoading"
+                     @click="dumpSwitchMechanism(shop)"
+                   >
+                     {{ switchMechanismLoading ? '采样中...' : '采样切换机制' }}
+                   </button>
                   <button class="action-link" @click="clickLogin(shop)">点击登录</button>
                   <button class="action-link" @click="openFastPasteCk(shop)">粘贴CK</button>
                   <button class="action-link" @click="openEditCkShop(shop)"><Pencil :size="11" /> 编辑</button>
@@ -1351,6 +1382,27 @@ onMounted(load)
         <p v-else class="muted-cell" style="margin-top: 8px">
           尚未运行。开始后每店会依次「切换 → 校验卖家接口 company_id → 回写 CK」，失败不影响后续店铺。
         </p>
+      </div>
+
+      <!-- 真实切换机制采样结果 -->
+      <div v-if="showSwitchMechanism" class="modal-overlay" @click.self="showSwitchMechanism = false">
+        <div class="modal-dialog">
+          <div class="modal-header">
+            <h2>真实店铺切换机制采样</h2>
+            <button class="modal-close" @click="showSwitchMechanism = false">×</button>
+          </div>
+          <div class="modal-body">
+            <p class="import-hint">
+              这是从正在运行的 Ozon 卖家后台页面抓到的真实证据：公司列表接口返回、
+              切换器 DOM 与 Cookie 中的公司标识。<strong>请把以下内容整段复制给开发</strong>，
+              用于把切店适配从「接口校验」升级为「按真实控件切换」。
+            </p>
+            <pre class="mechanism-dump">{{ JSON.stringify(switchMechanism, null, 2) }}</pre>
+          </div>
+          <div class="modal-footer">
+            <button class="btn" @click="showSwitchMechanism = false">关闭</button>
+          </div>
+        </div>
       </div>
 
       <!-- 设置共享账号登录邮箱 -->
@@ -1778,4 +1830,5 @@ onMounted(load)
 .batch-switch-msg { font-size: 11px; color: var(--text-secondary); display: block; max-width: 420px; word-break: break-word; }
 .batch-switch-option { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--text-secondary); cursor: pointer; }
 .batch-switch-option input { cursor: pointer; }
+.mechanism-dump { max-height: 380px; overflow: auto; padding: 10px; border: 1px solid var(--border-color-light); border-radius: 6px; background: var(--bg-input); font-family: monospace; font-size: 11px; line-height: 1.6; white-space: pre-wrap; word-break: break-all; }
 </style>

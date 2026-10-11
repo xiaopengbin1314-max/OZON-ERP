@@ -12,7 +12,7 @@ from __future__ import annotations
 import pytest
 
 from erp.modules.store import keeper as keeper_module
-from erp.modules.store.keeper import OzonShopSessionKeeper, get_shared_profile_dir
+from erp.modules.store.keeper import OzonShopSessionKeeper, get_shared_profile_dir, keeper
 from erp.modules.store.models import OzonSellerShop
 from erp.modules.store.switch_queue import SharedSwitchQueue, SwitchQueueError
 
@@ -498,6 +498,102 @@ def test_close_shared_browser_requires_running_session():
     """未运行时会话请求关闭应如实返回 ok=False。"""
     k = OzonShopSessionKeeper()
     assert k.close_shared_identity_browser(888888)["ok"] is False
+
+
+# ---------------------------------------------------------------------------
+# 真实切换机制采样（离线可测的部分）
+# ---------------------------------------------------------------------------
+
+
+def test_dump_switch_mechanism_times_out_without_browser():
+    """浏览器未运行时采样应如实返回 ok=False（说明原因），而不是抛错。"""
+    k = OzonShopSessionKeeper()
+    result = k.dump_shared_switch_mechanism(777777)
+    assert result["ok"] is False
+    # 未打开会话时报「未打开」，打开了但不响应时报「超时」，两者都是如实失败
+    assert "未打开" in result["reason"] or "超时" in result["reason"]
+
+
+def test_dump_switch_mechanism_collects_evidence_from_page():
+    """采样应收集公司列表接口结果、切换器 DOM 与 Cookie 公司标识。"""
+    k = OzonShopSessionKeeper()
+    session_id = 8501
+
+    class FakeLocator:
+        @property
+        def url(self):
+            return "https://seller.ozon.ru/app/products?company_id=700002"
+
+        def evaluate(self, script, arg=None):
+            if "companies" in str(script):
+                return {"status": 200, "body": {"companies": [{"id": 700001}, {"id": 700002}]}}
+            if "querySelectorAll" in str(script):
+                return {
+                    "title": "Ozon Seller",
+                    "switchers": [{"tag": "DIV", "text": "AI-23", "testid": "company-switcher"}],
+                    "buttonSample": [],
+                    "cookieCompanyId": "700002",
+                    "localStorageCompany": [],
+                }
+            return {}
+
+    class FakePage:
+        url = "https://seller.ozon.ru/app/products?company_id=700002"
+
+        def evaluate(self, script, arg=None):
+            return FakeLocator().evaluate(script, arg)
+
+    try:
+        with k._identity_lock:
+            k._identity_sessions[session_id] = {"running": True, "shared": True}
+            k._identity_commands[session_id] = [{"action": "dump_switch_mechanism"}]
+        k._process_identity_commands(session_id, FakePage())
+        with k._identity_lock:
+            state = k._identity_sessions[session_id]
+        evidence = state.get("switch_mechanism")
+        assert evidence is not None
+        assert evidence["url"].endswith("company_id=700002")
+        assert evidence["dom"]["cookieCompanyId"] == "700002"
+        assert evidence["dom"]["switchers"][0]["testid"] == "company-switcher"
+        assert "companyEndpoints" in evidence
+    finally:
+        with k._identity_lock:
+            k._identity_sessions.pop(session_id, None)
+            k._identity_commands.pop(session_id, None)
+
+
+def test_dump_switch_mechanism_survives_page_errors():
+    """页面 evaluate 报错时也应返回结构化的错误信息，不抛出。"""
+    k = OzonShopSessionKeeper()
+
+    class BrokenPage:
+        url = "about:blank"
+
+        def evaluate(self, script, arg=None):
+            raise RuntimeError("page crashed")
+
+    evidence = k._dump_switch_mechanism(BrokenPage())
+    assert evidence["url"] == "about:blank"
+    assert "error" in evidence["dom"]
+
+
+def test_dump_switch_mechanism_requires_existing_shop(api_client, db_session):
+    """店铺不存在时接口返回 404。"""
+    res = api_client.post("/api/v1/ozon/ck/shops/999999/shared-identity-dump-switch")
+    assert res.status_code == 404
+    assert "不存在" in res.json()["detail"]
+
+
+def test_dump_switch_mechanism_reports_busy_browser(api_client, db_session, monkeypatch):
+    """浏览器未运行（采样不到）时接口返回 400 并说明原因。"""
+    shop = _make_shop(db_session, "DumpShop", "779001", "dump@example.com")
+    monkeypatch.setattr(
+        keeper, "dump_shared_switch_mechanism",
+        lambda shop_id: {"ok": False, "reason": "采样超时：浏览器线程可能在忙或页面未就绪"},
+    )
+    res = api_client.post(f"/api/v1/ozon/ck/shops/{shop.id}/shared-identity-dump-switch")
+    assert res.status_code == 400
+    assert "超时" in res.json()["detail"]
 
 
 # ---------------------------------------------------------------------------

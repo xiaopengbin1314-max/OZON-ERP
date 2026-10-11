@@ -722,6 +722,28 @@ def reset_shared_identity_batch() -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.post(
+    "/api/v1/ozon/ck/shops/{shop_id}/shared-identity-dump-switch",
+    summary="采样真实 Ozon 店铺切换机制（公司列表接口 / 切换器 DOM / Cookie 标识）",
+)
+def dump_shared_switch_mechanism(
+    shop_id: int, session: Session = Depends(get_session)
+) -> dict[str, Any]:
+    """Collect live evidence about Ozon's company switcher.
+
+    The switch adapter is currently verified by comparing the ``company_id`` the
+    seller API echoes back, which is trustworthy but does not tell us *how* the
+    UI switches.  This endpoint samples the running page so a live run produces
+    real evidence instead of guesswork.
+    """
+    if not session.get(service.OzonSellerShop, shop_id):
+        raise HTTPException(status_code=404, detail="保活店铺不存在")
+    result = service.keeper.dump_shared_switch_mechanism(shop_id)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("reason") or "采样失败")
+    return result
+
+
 class SharedIdentityEmailRequest(BaseModel):
     loginEmail: str
     shopIds: list[int] | None = None

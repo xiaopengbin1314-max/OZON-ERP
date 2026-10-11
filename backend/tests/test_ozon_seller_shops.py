@@ -149,18 +149,80 @@ def test_assess_pasted_ck_rejects_non_cookie_inputs():
 
 
 def test_cookie_matches_shop_helper():
-    """归属判定：一致放行、不一致拒绝、缺字段按老数据放行。"""
+    """归属判定：一致放行、不一致拒绝、**缺字段一律拒绝**。
+
+    缺 ``sc_company_id`` 曾经按「老数据」放行（返回 True）。但写入侧
+    ``_sync_identity_cookies`` 早就规定「缺少任一侧标识时无法证明归属，
+    不覆盖已有 CK」—— 写的时候不信、读的时候信，这个不对称本身就是缺陷：
+    共享账号下无归属的 CK 一旦进库就能进入健康池被租借，正是串号的入口。
+    现在两侧一致：无法证明归属即不可用。
+    """
     from erp.modules.store.keeper import _cookie_matches_shop
 
     assert _cookie_matches_shop("__Secure-access-token=t; sc_company_id=9001", "9001") is True
     assert _cookie_matches_shop("__Secure-access-token=t; sc_company_id=9002", "9001") is False
-    # 老数据没有 sc_company_id：无法证明归属，不因此判死
-    assert _cookie_matches_shop("__Secure-access-token=t", "9001") is True
+    # 缺 sc_company_id：无法证明归属 -> 拒绝（与写入侧口径一致）
+    assert _cookie_matches_shop("__Secure-access-token=t", "9001") is False
     # 空参数一律不放行
     assert _cookie_matches_shop("", "9001") is False
     assert _cookie_matches_shop("__Secure-access-token=t; sc_company_id=9001", "") is False
     # 前后空格与结尾无分号等书写差异不应误判
     assert _cookie_matches_shop(" sc_company_id = 9001 ; a=b", "9001") is True
+
+
+def test_cookie_ownership_writer_and_reader_agree(api_client, db_session):
+    """归属判定必须在写入侧与读取侧保持一致。
+
+    这是本类缺陷的根因：``_sync_identity_cookies``（写）拒绝无归属的 CK，
+    而 ``_cookie_matches_shop``（读）却放行 —— 同一份数据写的时候不信、
+    读的时候信，于是无归属 CK 只要能进库就能被租借出去。
+
+    本测试真实驱动写入路径，要求它在「有 token 但无 sc_company_id」时拒绝。
+    注意：必须传一个**库里真实存在**的 shop_id，否则函数会在
+    「店铺不存在」处提前返回，让断言变成假绿（这一点是本测试第一版踩过的坑）。
+    """
+    from erp.modules.store.keeper import _cookie_matches_shop, OzonShopSessionKeeper
+
+    expected = "9001"
+
+    # 读取侧：缺字段不可信
+    assert _cookie_matches_shop("__Secure-access-token=t", expected) is False
+    assert _cookie_matches_shop("a=b; c=d", expected) is False
+
+    # 造一家真实存在的店铺，确保能走到归属判定那一步
+    created = api_client.post(
+        "/api/v1/ozon/ck/shops",
+        json={"shopName": "归属对称店铺", "clientId": expected},
+    )
+    assert created.status_code == 200, created.text
+    shop_id = created.json()["id"]
+
+    class Ctx:
+        def cookies(self, urls):
+            # 有 token，但没有任何 sc_company_id
+            return [
+                {"name": "__Secure-access-token", "value": "tok",
+                 "domain": ".ozon.ru"},
+                {"name": "abt_data", "value": "x", "domain": ".ozon.ru"},
+            ]
+
+        def storage_state(self):
+            return {"cookies": [], "origins": []}
+
+    try:
+        result = OzonShopSessionKeeper()._sync_identity_cookies(shop_id, Ctx())
+        # 必须先确认没有在更早的分支上提前返回，否则这里的断言毫无意义
+        assert "不存在" not in result["reason"], (
+            f"未走到归属判定（提前返回于：{result['reason']}）—— 本测试将失去意义"
+        )
+        assert result["written"] is False, (
+            "写入侧接受了无归属的 CK，而读取侧会拒绝它 —— 两侧口径不一致"
+        )
+        assert "sc_company_id" in result["reason"] or "归属" in result["reason"], (
+            f"拒绝原因应说明是归属问题，实际：{result['reason']}"
+        )
+    finally:
+        api_client.delete(f"/api/v1/ozon/ck/shops/{shop_id}")
 
 
 def test_lease_refuses_token_belonging_to_another_company(api_client, db_session):

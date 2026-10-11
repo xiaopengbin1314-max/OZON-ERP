@@ -117,8 +117,16 @@ def _cookie_matches_shop(cookie_header: str, client_id: Any) -> bool:
     共享账号下所有店铺共用一个浏览器，切店未生效时写回的 CK 会带着上一家
     公司的 ``sc_company_id``。租借/保活前用它把这类脏记录挡在健康池之外。
 
-    取不到 ``sc_company_id`` 时返回 True：老数据可能没有这个字段，
-    此时无法证明归属，按既有行为放行（不因缺字段而误判全部店铺不可用）。
+    关于「取不到 ``sc_company_id`` 怎么办」：这里与写入侧
+    ``_sync_identity_cookies`` 保持一致，**按不可信处理**（返回 False）。
+    写入侧早就规定「缺少任一侧标识时无法证明归属，不覆盖已有 CK」，读取侧
+    原先却按放行处理 —— 同一份数据，写的时候不信、读的时候信，这个不对称
+    本身就是缺陷：只要有一条无归属的 CK 进到库里，它就能进入健康池被租借，
+    而共享账号下这正是「串号」的入口。
+
+    历史数据里确实存在缺该字段的 CK（早期抓取路径未落该 Cookie）。这类记录
+    在修复后会被判为不可用，这是**有意的**：无法证明归属就不该被租出去。
+    它们会显示为需保活，由保活流程重新抓取一份带归属的 CK 后自动恢复。
     """
     expected = str(client_id or "").strip()
     if not expected or not cookie_header:
@@ -130,7 +138,7 @@ def _cookie_matches_shop(cookie_header: str, client_id: Any) -> bool:
             company_id = value.strip()
             break
     if not company_id:
-        return True
+        return False
     return company_id == expected
 
 

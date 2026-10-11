@@ -152,5 +152,52 @@ def test_no_platform_string_comparison_in_module_services():
     assert violations == [], "平台选择应走适配器，禁止平台字符串分支：" + "; ".join(violations)
 
 
+def test_every_module_session_scope_is_isolated_in_tests():
+    """任何在模块顶层 import 了 session_scope 的模块都必须登记进测试隔离名单。
+
+    `session_scope` 是「模块内自己开库会话」的入口，不走 FastAPI 的
+    get_session 依赖覆盖。若某个模块没被 conftest 的 _modules_with_session_scope()
+    登记，测试调用它就会直连真实 PostgreSQL 并写入假数据。
+
+    这条边界曾经真实失守过：一次 CK 回写测试把 fixture 里的
+    sc_company_id 写进了生产库的 ozon_seller_shops。此测试确保不重演。
+    """
+    import sys
+
+    if str(BACKEND_DIR) not in sys.path:
+        sys.path.insert(0, str(BACKEND_DIR))
+
+    from tests.conftest import _modules_with_session_scope
+
+    registered = {module.__name__ for module in _modules_with_session_scope()}
+
+    # 扫描 erp/ 下所有顶层 import session_scope 的模块
+    offenders: list[str] = []
+    for path in sorted((BACKEND_DIR / "erp").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        imports_session_scope = False
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom) and node.module and "database" in node.module:
+                if any(alias.name == "session_scope" for alias in node.names):
+                    imports_session_scope = True
+                    break
+        if not imports_session_scope:
+            continue
+        # 换成模块名，用于与登记名单比对
+        relative = path.relative_to(BACKEND_DIR).with_suffix("")
+        parts = list(relative.parts)
+        if parts[-1] == "__init__":
+            parts.pop()
+        module_name = ".".join(parts)
+        if module_name not in registered:
+            offenders.append(module_name)
+
+    assert offenders == [], (
+        "以下模块在顶层 import 了 session_scope 但未登记到 "
+        "conftest._modules_with_session_scope()，测试会直连真实数据库："
+        + ", ".join(offenders)
+    )
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

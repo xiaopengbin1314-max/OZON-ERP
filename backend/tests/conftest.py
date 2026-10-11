@@ -63,7 +63,7 @@ def _modules_with_session_scope():
     from erp.modules.store import service as store_service
     from erp.modules.store import switch_queue as store_switch_queue
 
-    return [
+    modules = [
         core_database,
         category_sync,
         publish_service,
@@ -72,6 +72,17 @@ def _modules_with_session_scope():
         store_service,
         store_switch_queue,
     ]
+
+    # erp.main 的发布轮询是启动时的后台 daemon 线程，也会自开 session_scope。
+    # 导入它可能触发较重的初始化，故放在最后并容错。
+    try:
+        from erp import main as erp_main
+
+        modules.append(erp_main)
+    except Exception:  # noqa: BLE001 - 导入失败不应让整个夹具崩掉
+        pass
+
+    return modules
 
 
 @pytest.fixture()

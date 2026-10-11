@@ -1845,7 +1845,15 @@ class OzonShopSessionKeeper:
                     client_id=cid,
                     api_key=st.api_key or "",
                     profile_dir=profile_dir,
-                    ck_status="active" if st.seller_cookies and "__Secure-access-token" in st.seller_cookies else "renewing",
+                    # 与 lease_token 的健康判据保持一致：有 token 还须归属本站，
+                    # 否则标记为 active 却永远租不出去，成为静默死店。
+                    ck_status=(
+                        "active"
+                        if st.seller_cookies
+                        and "__Secure-access-token" in st.seller_cookies
+                        and _cookie_matches_shop(st.seller_cookies, cid)
+                        else "renewing"
+                    ),
                     cookie_header=st.seller_cookies or "",
                 )
                 session.add(new_shop)
@@ -1855,6 +1863,13 @@ class OzonShopSessionKeeper:
                 s = existing_shops[cid]
                 if not s.cookie_header and st.seller_cookies:
                     s.cookie_header = st.seller_cookies
+                    # 补进来的 CK 若同时满足「有 token + 归属本站」就同步转 active，
+                    # 否则会出现「有可用 CK 却停在 renewing」而租不出去的情况。
+                    if (
+                        "__Secure-access-token" in st.seller_cookies
+                        and _cookie_matches_shop(st.seller_cookies, cid)
+                    ):
+                        s.ck_status = "active"
                     updated_count += 1
                 if not s.profile_dir:
                     s.profile_dir = profile_dir

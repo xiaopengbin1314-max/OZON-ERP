@@ -205,6 +205,34 @@ def test_import_from_stores(api_client, db_session):
     assert found["hasCookie"] is True
 
 
+def test_import_from_stores_marks_crossed_cookie_as_renewing(api_client, db_session):
+    """导入时 Cookie 归属与店铺不一致，不得标记为 active。
+
+    否则会出现「状态是 active 但 lease_token 因归属校验租不出去」的静默死店，
+    用户看到健康却始终拿不到令牌，排查方向完全被带偏。
+    """
+    crossed = Store(
+        store_id="shop_crossed_sync",
+        alias="CrossedStore",
+        client_id="771001",
+        api_key="key771",
+        # token 有，但属于另一家公司
+        seller_cookies="__Secure-access-token=crossed_tok; sc_company_id=771999",
+        auth_status="active",
+    )
+    db_session.add(crossed)
+    db_session.commit()
+
+    res = api_client.post("/api/v1/ozon/ck/shops/import-from-stores")
+    assert res.status_code == 200
+
+    shops = api_client.get("/api/v1/ozon/ck/shops", params={"keyword": "771001"}).json()
+    found = next((s for s in shops["list"] if s["clientId"] == "771001"), None)
+    assert found is not None
+    assert found["ckStatus"] == "renewing", \
+        f"归属不符的店铺不应标记为 active，实际={found['ckStatus']}"
+
+
 def test_manual_api_store_cookie_is_linked_to_ck_pool(api_client, db_session):
     cookie = "__Secure-access-token=manual_token; sc_company_id=550001"
     created = api_client.post("/api/stores", json={

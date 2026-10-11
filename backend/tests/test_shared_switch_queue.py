@@ -501,8 +501,82 @@ def test_close_shared_browser_requires_running_session():
 
 
 # ---------------------------------------------------------------------------
-# ERP 重启后的队列状态核对
+# 批量设置登录邮箱（共享分组前提）
 # ---------------------------------------------------------------------------
+
+
+def test_set_login_email_for_selected_shops(api_client, db_session):
+    """为指定店铺批量写入邮箱后，共享分组立即可用。"""
+    a = _make_shop(db_session, "EmailA", "774001")
+    b = _make_shop(db_session, "EmailB", "774002")
+    c = _make_shop(db_session, "EmailC", "774003")
+
+    res = api_client.post(
+        "/api/v1/ozon/ck/shared-identity-set-email",
+        json={"loginEmail": "Main@Example.com", "shopIds": [a.id, b.id]},
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["updated"] == 2
+    # 邮箱应归一化为小写，避免大小写差异把同一账号算成两个 profile
+    assert body["loginEmail"] == "main@example.com"
+    assert body["sharedProfileDir"] == get_shared_profile_dir("main@example.com")
+
+    db_session.refresh(a)
+    db_session.refresh(b)
+    db_session.refresh(c)
+    assert a.login_email == "main@example.com"
+    assert b.login_email == "main@example.com"
+    assert c.login_email in (None, "")  # 未选中的店铺不受影响
+
+    groups = api_client.get("/api/v1/ozon/ck/shared-identity-accounts").json()
+    grouped = {g["loginEmail"]: g for g in groups["groups"]}
+    assert len(grouped["main@example.com"]["shops"]) == 2
+
+
+def test_set_login_email_applies_to_all_when_no_selection(api_client, db_session):
+    """不传 shopIds 时对全部店铺生效（本部署 24 家同账号的修复场景）。"""
+    _make_shop(db_session, "AllA", "775001")
+    _make_shop(db_session, "AllB", "775002")
+
+    res = api_client.post(
+        "/api/v1/ozon/ck/shared-identity-set-email",
+        json={"loginEmail": "all@example.com"},
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["updated"] >= 2
+
+    groups = api_client.get("/api/v1/ozon/ck/shared-identity-accounts").json()
+    grouped = {g["loginEmail"]: g for g in groups["groups"]}
+    assert len(grouped["all@example.com"]["shops"]) >= 2
+    assert groups["shopsWithoutEmail"] == 0
+
+
+def test_set_login_email_validates_input(api_client, db_session):
+    """空邮箱、非法格式与不存在的店铺都应被拒绝。"""
+    shop = _make_shop(db_session, "ValA", "776001")
+
+    empty = api_client.post(
+        "/api/v1/ozon/ck/shared-identity-set-email", json={"loginEmail": "   "}
+    )
+    assert empty.status_code == 400
+    assert "不能为空" in empty.json()["detail"]
+
+    bad = api_client.post(
+        "/api/v1/ozon/ck/shared-identity-set-email", json={"loginEmail": "not-an-email"}
+    )
+    assert bad.status_code == 400
+    assert "格式不正确" in bad.json()["detail"]
+
+    missing = api_client.post(
+        "/api/v1/ozon/ck/shared-identity-set-email",
+        json={"loginEmail": "ok@example.com", "shopIds": [shop.id, 999999]},
+    )
+    assert missing.status_code == 400
+    assert "不存在" in missing.json()["detail"]
+    # 校验失败时不应写入任何一行，避免半途改数据
+    db_session.refresh(shop)
+    assert shop.login_email in (None, "")
 
 
 def test_reconcile_marks_abandoned_items_interrupted():

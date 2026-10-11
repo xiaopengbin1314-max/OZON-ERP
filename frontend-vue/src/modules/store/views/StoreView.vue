@@ -383,6 +383,50 @@ async function refreshBatchSwitchStatus() {
   }
 }
 
+// -- 共享账号登录邮箱（共享 profile 由邮箱计算，必须先填）-------------------
+
+const showSharedEmailDialog = ref(false)
+const sharedEmailInput = ref('')
+const sharedEmailAll = ref(true)
+const sharedEmailSaving = ref(false)
+
+function openSharedEmailDialog() {
+  const anchor = ckShops.value.find((item) => item.id === sharedIdentityAnchorId.value)
+  sharedEmailInput.value = (anchor?.loginEmail || '').trim()
+  sharedEmailAll.value = true
+  showSharedEmailDialog.value = true
+}
+
+async function saveSharedEmail() {
+  const email = sharedEmailInput.value.trim()
+  if (!email) {
+    toast('请输入 Ozon 登录邮箱', 'error')
+    return
+  }
+  sharedEmailSaving.value = true
+  try {
+    const payload: { loginEmail: string; shopIds?: number[] } = { loginEmail: email }
+    if (!sharedEmailAll.value) {
+      const anchorId = sharedIdentityAnchorId.value
+      const targets = shopsInSharedAccount()
+        .filter((item) => item.id !== anchorId)
+        .map((item) => item.id)
+      payload.shopIds = [anchorId as number, ...targets]
+    }
+    const res = await http.post<{ updated: number; message: string }>(
+      '/api/v1/ozon/ck/shared-identity-set-email',
+      payload,
+    )
+    toast(res.data.message, 'success')
+    showSharedEmailDialog.value = false
+    await loadCkShops()
+  } catch (err) {
+    toast((err as Error).message, 'error')
+  } finally {
+    sharedEmailSaving.value = false
+  }
+}
+
 function batchItemStatusText(item: BatchSwitchItem): string {
   switch (item.status) {
     case 'pending':
@@ -1191,6 +1235,13 @@ onMounted(load)
                    >
                      批量切店
                    </button>
+                   <button
+                     v-if="shop.id === sharedIdentityAnchorId && statusForShop(shop)?.shared"
+                     class="action-link"
+                     @click="openSharedEmailDialog"
+                   >
+                     设置登录邮箱
+                   </button>
                   <button class="action-link" @click="clickLogin(shop)">点击登录</button>
                   <button class="action-link" @click="openFastPasteCk(shop)">粘贴CK</button>
                   <button class="action-link" @click="openEditCkShop(shop)"><Pencil :size="11" /> 编辑</button>
@@ -1300,6 +1351,45 @@ onMounted(load)
         <p v-else class="muted-cell" style="margin-top: 8px">
           尚未运行。开始后每店会依次「切换 → 校验卖家接口 company_id → 回写 CK」，失败不影响后续店铺。
         </p>
+      </div>
+
+      <!-- 设置共享账号登录邮箱 -->
+      <div v-if="showSharedEmailDialog" class="modal-overlay" @click.self="showSharedEmailDialog = false">
+        <div class="modal-dialog modal-sm">
+          <div class="modal-header">
+            <h2>设置共享账号登录邮箱</h2>
+            <button class="modal-close" @click="showSharedEmailDialog = false">×</button>
+          </div>
+          <div class="modal-body">
+            <p class="import-hint">
+              共享浏览器 profile 由该邮箱计算：<strong>同一 Ozon 登录账号下的店铺必须填同一个邮箱</strong>，
+              否则会被当成不同账号、无法共用一次登录。<br />
+              留空的店铺会全部落到同一个「default」profile，导致共享分组不成立。
+            </p>
+            <div class="form-group">
+              <label class="form-label">Ozon 登录邮箱 *</label>
+              <input
+                v-model="sharedEmailInput"
+                type="text"
+                class="form-input"
+                placeholder="例如：ozon-main@example.com"
+              />
+            </div>
+            <label class="batch-switch-option">
+              <input v-model="sharedEmailAll" type="checkbox" />
+              应用到保活池全部店铺（推荐：本池确为同一账号时）
+            </label>
+            <p v-if="!sharedEmailAll" class="muted-cell" style="margin-top: 6px; font-size: 12px">
+              未勾选时只写入当前锚定店铺与同账号已分组的店铺。
+            </p>
+          </div>
+          <div class="modal-footer">
+            <button class="btn" @click="showSharedEmailDialog = false">取消</button>
+            <button class="btn btn-primary" :disabled="sharedEmailSaving" @click="saveSharedEmail">
+              {{ sharedEmailSaving ? '保存中...' : '保存' }}
+            </button>
+          </div>
+        </div>
       </div>
     </div>
 

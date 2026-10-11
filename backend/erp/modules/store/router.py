@@ -722,6 +722,54 @@ def reset_shared_identity_batch() -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+class SharedIdentityEmailRequest(BaseModel):
+    loginEmail: str
+    shopIds: list[int] | None = None
+
+
+@router.post(
+    "/api/v1/ozon/ck/shared-identity-set-email",
+    summary="为一批店铺批量设置登录邮箱（共享账号分组的前提）",
+)
+def set_shared_identity_email(
+    body: SharedIdentityEmailRequest,
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """Write the Ozon login email onto selected shops.
+
+    The shared profile is derived from ``login_email``, so shops belonging to one
+    Ozon login must carry the same address.  They were all empty in this
+    deployment, which silently collapsed every shop into one "default" profile.
+    This endpoint makes the repair explicit instead of requiring per-row edits.
+    """
+    email = (body.loginEmail or "").strip().lower()
+    if not email:
+        raise HTTPException(status_code=400, detail="登录邮箱不能为空")
+    if "@" not in email:
+        raise HTTPException(status_code=400, detail="登录邮箱格式不正确")
+
+    stmt = select(service.OzonSellerShop)
+    if body.shopIds:
+        stmt = stmt.where(service.OzonSellerShop.id.in_(body.shopIds))
+    rows = session.scalars(stmt).all()
+    if body.shopIds and len(rows) != len(set(body.shopIds)):
+        found = {row.id for row in rows}
+        missing = sorted(set(body.shopIds) - found)
+        # 先校验再写入：避免半数店铺已改、半数报错
+        raise HTTPException(status_code=400, detail=f"以下店铺不存在：{missing}")
+
+    for row in rows:
+        row.login_email = email
+    session.flush()
+    return {
+        "ok": True,
+        "updated": len(rows),
+        "loginEmail": email,
+        "sharedProfileDir": get_shared_profile_dir(email),
+        "message": f"已为 {len(rows)} 家店铺设置登录邮箱；同账号店铺将共用一个浏览器 profile。",
+    }
+
+
 @router.get(
     "/api/v1/ozon/ck/shared-identity-accounts",
     summary="按登录邮箱列出共享同一账号的店铺分组（批量切店的候选集）",

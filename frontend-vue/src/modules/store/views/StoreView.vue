@@ -310,8 +310,14 @@ function shopsInSharedAccount(): SellerShopItem[] {
   const anchor = ckShops.value.find((item) => item.id === anchorId)
   const anchorEmail = (anchor?.loginEmail || '').trim().toLowerCase()
   if (!anchorEmail) {
-    // 没有登录邮箱就无法判定共享账号，退化为仅当前锚定店铺
-    return anchor ? [anchor] : []
+    // 没有登录邮箱时**不能**退化成「只有锚定店铺」。
+    //
+    // 后端 get_shared_profile_dir("") 会回落到同一个 "default" 共享目录，
+    // 也就是说邮箱为空时所有店铺本来就在同一个共享浏览器里，批量切店接口
+    // 也会正常接受（实测 200）。此前前端在此处只返回锚定店铺，导致面板
+    // 以「请确认各店登录邮箱已填写且一致」拒绝，与后端行为不一致 ——
+    // 把「标签不可读」误当成「功能不可用」。
+    return anchor ? ckShops.value : []
   }
   return ckShops.value.filter(
     (item) => (item.loginEmail || '').trim().toLowerCase() === anchorEmail,
@@ -327,7 +333,7 @@ function openBatchSwitchPanel() {
   const anchorId = sharedIdentityAnchorId.value
   const others = accountShops.filter((item) => item.id !== anchorId)
   if (!others.length) {
-    toast('当前共享账号下没有其他店铺可切换（请确认各店登录邮箱已填写且一致）', 'error')
+    toast('当前共享账号下没有其他店铺可切换（该账号仅绑定了锚定店铺这一家）', 'error')
     return
   }
   showBatchSwitchPanel.value = true

@@ -75,6 +75,62 @@ def test_shared_identity_accounts_groups_by_login_email(api_client, db_session):
     )
 
 
+def test_shops_without_email_still_share_one_profile(api_client, db_session):
+    """邮箱全空时，所有店铺仍落在同一个共享 profile —— 不能当成「分组不成立」。
+
+    回归防护：文档与前端都曾把「login_email 全空」当成阻断项，理由是没有邮箱
+    就无法判定共享账号。但 get_shared_profile_dir("") 会回落到同一个 "default"
+    标识，邮箱为空时店铺本来就在同一个共享浏览器里，批量切店接口也正常接受。
+    把「标签不可读」误判成「功能不可用」会导致前端无谓地拒绝用户操作。
+    """
+    for index, client_id in enumerate(("880001", "880002", "880003"), start=1):
+        _make_shop(db_session, f"NoMail-Shop{index}", client_id, email="")
+
+    body = api_client.get("/api/v1/ozon/ck/shared-identity-accounts").json()
+    no_email = next(g for g in body["groups"] if g["loginEmail"] == "")
+    assert no_email["hasEmail"] is False
+    names = {s["shopName"] for s in no_email["shops"]}
+    assert {"NoMail-Shop1", "NoMail-Shop2", "NoMail-Shop3"} <= names
+
+    # 且解析出的共享目录必须是同一个（= default 回落），共享登录才成立
+    dirs = {get_shared_profile_dir("")}
+    assert len(dirs) == 1
+    assert dirs.pop() == no_email["sharedProfileDir"]
+
+
+def test_batch_switch_accepts_shops_without_email(api_client, db_session):
+    """没有 login_email 也必须能启动批量切店（后端从不据此拒绝）。"""
+    from erp.modules.store import switch_queue as queue_module
+
+    anchor = _make_shop(db_session, "NoMail-Anchor", "881101", email="")
+    target = _make_shop(db_session, "NoMail-Target", "881102", email="")
+    anchor.cookie_header = "__Secure-access-token=t; sc_company_id=881101"
+    anchor.ck_status = "active"
+    target.cookie_header = "__Secure-access-token=t; sc_company_id=881102"
+    target.ck_status = "active"
+    db_session.commit()
+
+    # switch_queue 是进程级单例，测试结束时必须还原为空闲态，
+    # 否则后续「空闲时应报错」之类的用例会被污染。
+    try:
+        res = api_client.post(
+            "/api/v1/ozon/ck/shared-identity-batch",
+            json={"shopIds": [anchor.id, target.id], "anchorShopId": anchor.id},
+        )
+        # 允许因为「浏览器未打开」而在业务上报失败，但**不得**因缺邮箱被拒
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["total"] == 2
+        assert {i["shopId"] for i in body["items"]} == {anchor.id, target.id}
+    finally:
+        api_client.post("/api/v1/ozon/ck/shared-identity-batch/stop")
+        api_client.post("/api/v1/ozon/ck/shared-identity-batch/reset")
+        # 队列是进程级单例，且 stop 后后台线程可能仍在收尾；直接强制回空闲态，
+        # 避免污染后续「空闲时应报错」之类的用例。
+        with queue_module.switch_queue._lock:
+            queue_module.switch_queue._state = queue_module.switch_queue._idle_state()
+
+
 # ---------------------------------------------------------------------------
 # 参数校验
 # ---------------------------------------------------------------------------

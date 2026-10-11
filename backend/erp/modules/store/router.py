@@ -809,7 +809,10 @@ def list_shared_identity_accounts(session: Session = Depends(get_session)) -> di
             {
                 "loginEmail": row.login_email or "",
                 "hasEmail": bool(email),
-                "sharedProfileDir": get_shared_profile_dir(email) if email else "",
+                # 没有邮箱时**也要**给出真实的共享目录：get_shared_profile_dir("")
+                # 会回落到 "default"，这些店铺本来就共用一个浏览器。此前这里返回
+                # 空串，看起来像「共享分组不成立」，导致（人和文档）误判为阻断项。
+                "sharedProfileDir": get_shared_profile_dir(email),
                 "shops": [],
             },
         )

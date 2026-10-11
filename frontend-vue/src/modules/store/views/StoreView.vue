@@ -125,10 +125,13 @@ interface BatchSwitchState {
   currentShopName: string
   message: string
   items: BatchSwitchItem[]
+  closeWhenDone: boolean
+  browserClosed: boolean
 }
 const batchSwitch = ref<BatchSwitchState | null>(null)
 const batchSwitchPolling = ref(false)
 const showBatchSwitchPanel = ref(false)
+const batchCloseWhenDone = ref(true)
 
 const showCkEditor = ref(false)
 const ckEditorTitle = ref('添加保活店铺')
@@ -317,6 +320,7 @@ async function startBatchSwitch() {
       shopIds: targets,
       anchorShopId: anchorId,
       syncCookies: true,
+      closeWhenDone: batchCloseWhenDone.value,
     })
     batchSwitch.value = res.data
     toast(`已开始批量切店，共 ${res.data.total} 家店铺`, 'success')
@@ -1241,6 +1245,10 @@ onMounted(load)
             重置
           </button>
           <button class="action-link" @click="refreshBatchSwitchStatus">刷新状态</button>
+          <label class="batch-switch-option">
+            <input v-model="batchCloseWhenDone" type="checkbox" :disabled="batchSwitch?.running" />
+            全部完成后自动关闭共享浏览器
+          </label>
           <span v-if="batchSwitch?.running" class="muted-cell">
             正在处理：{{ batchSwitch?.currentShopName || '—' }}
           </span>
@@ -1250,6 +1258,10 @@ onMounted(load)
           <span>共 {{ batchSwitch.total }} 家</span>
           <span style="color: #059669">成功 {{ batchSwitch.succeeded }}</span>
           <span style="color: #dc2626">失败 {{ batchSwitch.failed }}</span>
+          <span
+            v-if="!batchSwitch.running && batchSwitch.browserClosed"
+            class="cookie-tag active"
+          >共享浏览器已关闭</span>
           <span class="muted-cell">{{ batchSwitch.message }}</span>
         </div>
 
@@ -1674,4 +1686,6 @@ onMounted(load)
 .batch-switch-summary { display: flex; align-items: center; gap: 14px; font-size: 12px; margin-bottom: 10px; flex-wrap: wrap; }
 .batch-switch-table { font-size: 12px; }
 .batch-switch-msg { font-size: 11px; color: var(--text-secondary); display: block; max-width: 420px; word-break: break-word; }
+.batch-switch-option { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--text-secondary); cursor: pointer; }
+.batch-switch-option input { cursor: pointer; }
 </style>

@@ -665,6 +665,7 @@ class SharedSwitchBatchRequest(BaseModel):
     shopIds: list[int]
     anchorShopId: int
     syncCookies: bool = True
+    closeWhenDone: bool = False
 
 
 @router.post(
@@ -676,7 +677,10 @@ def start_shared_identity_batch(body: SharedSwitchBatchRequest) -> dict[str, Any
 
     try:
         return switch_queue.switch_queue.start(
-            body.shopIds, body.anchorShopId, sync_cookies=body.syncCookies
+            body.shopIds,
+            body.anchorShopId,
+            sync_cookies=body.syncCookies,
+            close_when_done=body.closeWhenDone,
         )
     except switch_queue.SwitchQueueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

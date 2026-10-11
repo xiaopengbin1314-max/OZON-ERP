@@ -403,3 +403,98 @@ def test_sync_cookies_returns_false_without_running_session():
     """没有运行中的共享会话时，回写接口返回 False 而不是抛错。"""
     k = OzonShopSessionKeeper()
     assert k.sync_shared_identity_cookies(999999) is False
+
+
+# ---------------------------------------------------------------------------
+# 批量结束后自动关闭浏览器
+# ---------------------------------------------------------------------------
+
+
+def _queue_with_items(items: list[dict]) -> SharedSwitchQueue:
+    queue = SharedSwitchQueue()
+    queue._state = {
+        **SharedSwitchQueue._idle_state(),
+        "running": True,
+        "anchorShopId": 1,
+        "total": len(items),
+        "items": items,
+    }
+    return queue
+
+
+def _item(shop_id: int, client_id: str) -> dict:
+    return {
+        "shopId": shop_id, "shopName": f"S{shop_id}", "clientId": client_id,
+        "status": "pending", "message": "", "sellerApiStatus": None,
+        "cookieSynced": False, "finishedAt": "",
+    }
+
+
+def test_queue_closes_browser_when_done(monkeypatch):
+    """close_when_done=True 时，队列结束后请求关闭共享浏览器。"""
+    closed: list[int] = []
+    monkeypatch.setattr(
+        SharedSwitchQueue, "_switch_one",
+        lambda self, a, s, c, sync: {"ok": True, "message": "ok",
+                                     "sellerApiStatus": 200, "cookieSynced": True},
+    )
+    monkeypatch.setattr(
+        keeper_module.keeper, "close_shared_identity_browser",
+        lambda session_id: closed.append(session_id) or {"ok": True},
+    )
+
+    queue = _queue_with_items([_item(41, "700401"), _item(42, "700402")])
+    result = queue._run(anchor_shop_id=1, sync_cookies=True, close_when_done=True)
+
+    assert closed == [1]
+    assert result["browserClosed"] is True
+    status = queue.status()
+    assert status["browserClosed"] is True
+    assert status["running"] is False
+    assert "完成" in status["message"]
+
+
+def test_queue_does_not_close_browser_by_default(monkeypatch):
+    """默认不关闭浏览器，共享会话保持开启供后续操作。"""
+    closed: list[int] = []
+    monkeypatch.setattr(
+        SharedSwitchQueue, "_switch_one",
+        lambda self, a, s, c, sync: {"ok": True, "message": "ok",
+                                     "sellerApiStatus": 200, "cookieSynced": True},
+    )
+    monkeypatch.setattr(
+        keeper_module.keeper, "close_shared_identity_browser",
+        lambda session_id: closed.append(session_id) or {"ok": True},
+    )
+
+    queue = _queue_with_items([_item(43, "700403")])
+    result = queue._run(anchor_shop_id=1, sync_cookies=True, close_when_done=False)
+
+    assert closed == []
+    assert result["browserClosed"] is False
+
+
+def test_queue_reports_close_failure_without_failing_batch(monkeypatch):
+    """自动关闭失败时，队列结果仍算成功，但原因写进 message。"""
+    monkeypatch.setattr(
+        SharedSwitchQueue, "_switch_one",
+        lambda self, a, s, c, sync: {"ok": True, "message": "ok",
+                                     "sellerApiStatus": 200, "cookieSynced": True},
+    )
+    monkeypatch.setattr(
+        keeper_module.keeper, "close_shared_identity_browser",
+        lambda session_id: {"ok": False, "reason": "共享浏览器未在运行"},
+    )
+
+    queue = _queue_with_items([_item(44, "700404")])
+    result = queue._run(anchor_shop_id=1, sync_cookies=False, close_when_done=True)
+
+    assert result["succeeded"] == 1
+    assert result["browserClosed"] is False
+    assert "自动关闭失败" in queue.status()["message"]
+
+
+def test_close_shared_browser_requires_running_session():
+    """未运行时会话请求关闭应如实返回 ok=False。"""
+    k = OzonShopSessionKeeper()
+    assert k.close_shared_identity_browser(888888)["ok"] is False

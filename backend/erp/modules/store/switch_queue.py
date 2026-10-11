@@ -60,6 +60,8 @@ class SharedSwitchQueue:
             "startedAt": "",
             "finishedAt": "",
             "message": "尚未启动批量切店",
+            "closeWhenDone": False,
+            "browserClosed": False,
             "items": [],
         }
 
@@ -106,11 +108,14 @@ class SharedSwitchQueue:
         shop_ids: list[int],
         anchor_shop_id: int,
         sync_cookies: bool = True,
+        close_when_done: bool = False,
     ) -> dict[str, Any]:
         """把一批店铺加入共享会话的切换队列并后台执行。
 
         ``shop_ids`` 是本地 ``OzonSellerShop.id``；``anchor_shop_id`` 是当前持有
-        共享浏览器会话的锚定店铺。返回排队结果（job id + 队列快照）。
+        共享浏览器会话的锚定店铺。``close_when_done`` 为真时，队列跑完
+        （含被用户停止）自动关闭共享浏览器并释放 profile 锁。
+        返回排队结果（job id + 队列快照）。
         """
         if not shop_ids:
             raise SwitchQueueError("请至少选择一家需要切换的店铺")
@@ -157,20 +162,27 @@ class SharedSwitchQueue:
                 "currentShopId": items[0]["shopId"] if items else None,
                 "startedAt": datetime.now().isoformat(timespec="seconds"),
                 "message": f"已开始批量切店，共 {len(items)} 家店铺",
+                "closeWhenDone": bool(close_when_done),
                 "items": items,
             }
 
         job = job_store.submit(
             JOB_MODULE,
             f"共享账号批量切店（{len(shop_ids)} 家店铺）",
-            lambda reporter: self._run(anchor_shop_id, sync_cookies, reporter),
+            lambda reporter: self._run(anchor_shop_id, sync_cookies, close_when_done, reporter),
         )
         self._update(jobId=job["id"])
         return {"ok": True, "jobId": job["id"], **self.status()}
 
     # -- 执行 ---------------------------------------------------------------
 
-    def _run(self, anchor_shop_id: int, sync_cookies: bool, reporter: Any = None) -> dict[str, Any]:
+    def _run(
+        self,
+        anchor_shop_id: int,
+        sync_cookies: bool,
+        close_when_done: bool = False,
+        reporter: Any = None,
+    ) -> dict[str, Any]:
         """后台线程主循环：逐店切店 → 等待校验 → 回写 CK。"""
         with self._lock:
             items = [dict(item) for item in self._state.get("items", [])]
@@ -229,16 +241,33 @@ class SharedSwitchQueue:
             if was_stopped
             else f"批量切店完成：成功 {succeeded} 家，失败 {failed} 家，共 {total} 家"
         )
+        closed = False
+        if close_when_done:
+            # 关闭失败不影响队列结果，但要把原因写进 message 供用户判断
+            try:
+                outcome = keeper_module.keeper.close_shared_identity_browser(anchor_shop_id)
+                closed = bool(outcome.get("ok"))
+                if not closed:
+                    summary += f"（自动关闭失败：{outcome.get('reason') or '未知原因'}）"
+            except Exception as exc:  # noqa: BLE001
+                summary += f"（自动关闭异常：{type(exc).__name__}）"
         self._update(
             running=False,
             currentShopId=None,
             currentShopName="",
             message=summary,
             finishedAt=datetime.now().isoformat(timespec="seconds"),
+            browserClosed=closed,
         )
         if reporter is not None:
             reporter(total, total)
-        return {"total": total, "succeeded": succeeded, "failed": failed, "stopped": was_stopped}
+        return {
+            "total": total,
+            "succeeded": succeeded,
+            "failed": failed,
+            "stopped": was_stopped,
+            "browserClosed": closed,
+        }
 
     def _switch_one(
         self, anchor_shop_id: int, shop_id: int, client_id: str, sync_cookies: bool

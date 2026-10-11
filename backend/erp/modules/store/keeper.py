@@ -1062,6 +1062,14 @@ class OzonShopSessionKeeper:
                         state = self._identity_sessions.get(shop_id)
                         if state is not None and int(state.get("cookie_sync_seq") or 0) == seq:
                             state["cookie_sync_ok"] = ok
+                elif action == "close_browser":
+                    # Setting auto_close makes the main loop exit on its next
+                    # tick and run the teardown path in _run_identity_browser.
+                    with self._identity_lock:
+                        state = self._identity_sessions.get(shop_id)
+                        if state is not None:
+                            state["auto_close"] = True
+                    note = "已收到关闭指令，共享浏览器即将退出"
                 elif action == "screenshot":
                     shot = self._screenshot_path(shop_id)
                     page.screenshot(path=shot, full_page=False)
@@ -1181,6 +1189,24 @@ class OzonShopSessionKeeper:
                 page.context.close()
             except Exception:
                 pass
+
+    def close_shared_identity_browser(self, session_id: int) -> dict[str, Any]:
+        """Request the browser loop to close and release the shared profile.
+
+        Used when a batch run finishes: the browser is kept open across switches
+        (that is the whole point of a shared session), but leaving a visible
+        window behind after the batch ends surprises users and holds the profile
+        lock, which blocks the next open.  Closing is requested through the same
+        command queue the switches use, so it happens on the browser thread.
+        """
+        with self._identity_lock:
+            state = self._identity_sessions.get(session_id)
+            if not (state and state.get("running")):
+                return {"ok": False, "reason": "共享浏览器未在运行"}
+            state["auto_close"] = True
+            state["message"] = "批量任务已结束，正在关闭共享浏览器…"
+        self._queue_identity_command(session_id, {"action": "close_browser"})
+        return {"ok": True}
 
     def sync_shared_identity_cookies(self, session_id: int) -> bool:
         """Ask the browser thread to write the live cookies back to the active shop.

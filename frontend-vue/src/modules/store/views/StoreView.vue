@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import {
   Clock,
   FolderPlus,
@@ -172,6 +172,8 @@ function switchTab(tab: 'stores' | 'ck_pool') {
   if (tab === 'ck_pool') {
     loadCkShops()
   } else {
+    // 离开保活池就停掉身份浏览器的轮询，避免后台空转
+    stopIdentityPolling()
     load()
   }
 }
@@ -263,17 +265,43 @@ async function switchSharedIdentityShop(target: SellerShopItem) {
   }
 }
 
+const identityPollTimers = new Map<number, number>()
+
+function stopIdentityPolling() {
+  for (const timer of identityPollTimers.values()) {
+    window.clearTimeout(timer)
+  }
+  identityPollTimers.clear()
+}
+
 async function refreshIdentityBrowserStatus(shop: SellerShopItem) {
+  // 同一店铺只保留一个轮询定时器：反复点击「打开浏览器」不会叠加请求
+  const pending = identityPollTimers.get(shop.id)
+  if (pending !== undefined) {
+    window.clearTimeout(pending)
+    identityPollTimers.delete(shop.id)
+  }
   try {
     const response = await http.get(`/api/v1/ozon/ck/shops/${shop.id}/identity-browser`)
     identityBrowserStatus.value[shop.id] = response.data
-    if (currentTab.value === 'ck_pool') {
-      window.setTimeout(() => refreshIdentityBrowserStatus(shop), 5000)
+    // 只在「保活池」页且浏览器确实在跑时才继续轮询，避免离开页面后空转
+    const stillRunning = currentTab.value === 'ck_pool' && response.data?.running
+    if (stillRunning) {
+      const timer = window.setTimeout(() => {
+        identityPollTimers.delete(shop.id)
+        void refreshIdentityBrowserStatus(shop)
+      }, 5000)
+      identityPollTimers.set(shop.id, timer)
     }
   } catch {
     // The shop may have been removed while its browser is open.
   }
 }
+
+onUnmounted(() => {
+  stopIdentityPolling()
+  batchSwitchPolling.value = false
+})
 
 // -- 共享账号批量切店 ------------------------------------------------------
 

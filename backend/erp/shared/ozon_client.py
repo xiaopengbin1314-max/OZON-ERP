@@ -64,7 +64,15 @@ def _get_store_credentials(store_id: str | None = None) -> tuple[str | None, str
     return None, None
 
 
-def _call_ozon_api(endpoint: str, body: dict[str, Any], client_id=None, api_key=None) -> dict[str, Any]:
+def _call_ozon_api(
+    endpoint: str,
+    body: dict[str, Any],
+    client_id=None,
+    api_key=None,
+    *,
+    timeout: float = 45,
+    max_attempts: int = 3,
+) -> dict[str, Any]:
     if not client_id or not api_key:
         client_id, api_key = _get_store_credentials()
 
@@ -78,28 +86,43 @@ def _call_ozon_api(endpoint: str, body: dict[str, Any], client_id=None, api_key=
     }
 
     url = f"{OZON_API_BASE}{endpoint}"
-    try:
-        resp = requests.post(url, json=body, headers=headers, timeout=30)
+    last_error: str | None = None
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
         try:
-            data = resp.json()
-        except ValueError:
-            # 响应不是 JSON（网关错误页/空响应/被中间层改写）：保留原始文本便于定位，
-            # 并给出可读错误，避免笼统的“请求异常: Extra data ...”。
-            snippet = (resp.text or "")[:300]
-            raise OzonAPIError(
-                f"Ozon 返回非 JSON 响应（HTTP {resp.status_code}）：{snippet}", resp.status_code or 502
-            ) from None
-        if resp.status_code != 200:
-            raise OzonAPIError(f"Ozon API 错误: {data.get('message', resp.text)}", resp.status_code)
-        return data
-    except requests.exceptions.Timeout:
-        raise OzonAPIError("Ozon API 请求超时") from None
-    except requests.exceptions.ConnectionError:
-        raise OzonAPIError("无法连接 Ozon API 服务器") from None
-    except OzonAPIError:
-        raise
-    except requests.exceptions.RequestException as exc:
-        raise OzonAPIError(f"请求异常: {exc}") from None
+            # 显式禁用环境代理（HTTP_PROXY/HTTPS_PROXY）。本机 Clash 的 7897
+            # 端口能连 Google，但对 api-seller.ozon.ru 会在 TLS 握手阶段被断开；
+            # 直连 Ozon 反而正常。Ozon OpenAPI 必须走直连，不能继承系统代理。
+            resp = requests.post(
+                url,
+                json=body,
+                headers=headers,
+                timeout=timeout,
+                proxies={"http": None, "https": None},
+            )
+            try:
+                data = resp.json()
+            except ValueError:
+                # 响应不是 JSON（网关错误页/空响应/被中间层改写）：保留原始文本便于定位，
+                # 并给出可读错误，避免笼统的“请求异常: Extra data ...”。
+                snippet = (resp.text or "")[:300]
+                raise OzonAPIError(
+                    f"Ozon 返回非 JSON 响应（HTTP {resp.status_code}）：{snippet}", resp.status_code or 502
+                ) from None
+            if resp.status_code != 200:
+                raise OzonAPIError(f"Ozon API 错误: {data.get('message', resp.text)}", resp.status_code)
+            return data
+        except requests.exceptions.Timeout:
+            last_error = "Ozon API 请求超时"
+        except requests.exceptions.ConnectionError:
+            last_error = "无法连接 Ozon API 服务器"
+        except OzonAPIError:
+            raise
+        except requests.exceptions.RequestException as exc:
+            raise OzonAPIError(f"请求异常: {exc}") from None
+        if attempt < attempts - 1:
+            time.sleep(1.5 if attempt == 0 else 4.0)
+    raise OzonAPIError(f"{last_error}（已重试 {attempts} 次）") from None
 
 
 # ========== 内存 + 文件双级缓存 ==========
@@ -307,8 +330,42 @@ def import_products(items, client_id=None, api_key=None):
     return _call_ozon_api("/v3/product/import", {"items": items}, client_id, api_key)
 
 
+def update_product_attributes(items, client_id=None, api_key=None):
+    """Set existing/new attribute values only. Ozon does not support deletion here."""
+    return _call_ozon_api("/v1/product/attributes/update", {"items": items}, client_id, api_key)
+
+
 def get_import_info(task_id, client_id=None, api_key=None):
     return _call_ozon_api("/v1/product/import/info", {"task_id": task_id}, client_id, api_key)
+
+
+def archive_products(product_ids, client_id=None, api_key=None):
+    """归档商品：`/v1/product/archive`（body `{"product_id": [int, ...]}`）。
+
+    Ozon 归档后商品在卖家后台进入「归档」分区，可随时取消归档恢复。
+    """
+    ids = []
+    for raw in product_ids or []:
+        try:
+            ids.append(int(str(raw).strip()))
+        except (TypeError, ValueError):
+            continue
+    if not ids:
+        raise OzonAPIError("归档失败：商品 ID 必须为 Ozon 数字 product_id", 400)
+    return _call_ozon_api("/v1/product/archive", {"product_id": ids}, client_id, api_key)
+
+
+def unarchive_products(product_ids, client_id=None, api_key=None):
+    """取消归档：`/v1/product/unarchive`（body 与归档一致）。"""
+    ids = []
+    for raw in product_ids or []:
+        try:
+            ids.append(int(str(raw).strip()))
+        except (TypeError, ValueError):
+            continue
+    if not ids:
+        raise OzonAPIError("取消归档失败：商品 ID 必须为 Ozon 数字 product_id", 400)
+    return _call_ozon_api("/v1/product/unarchive", {"product_id": ids}, client_id, api_key)
 
 
 def get_key_expiry(client_id=None, api_key=None):
@@ -445,7 +502,7 @@ def list_all_products(client_id=None, api_key=None, status_filter=None, page_siz
     return all_items
 
 
-def get_product_info_list(product_ids, client_id=None, api_key=None):
+def get_product_info_list(product_ids, client_id=None, api_key=None, *, timeout: float = 45, max_attempts: int = 3):
     ids: list[int] = []
     seen: set[int] = set()
     for pid in product_ids:
@@ -462,11 +519,26 @@ def get_product_info_list(product_ids, client_id=None, api_key=None):
     if not ids:
         return []
 
-    result = _call_ozon_api("/v3/product/info/list", {"product_id": ids}, client_id, api_key)
+    result = _call_ozon_api(
+        "/v3/product/info/list",
+        {"product_id": ids},
+        client_id,
+        api_key,
+        timeout=timeout,
+        max_attempts=max_attempts,
+    )
     return result.get("items") or result.get("result") or []
 
 
-def get_product_info(product_id=None, offer_id=None, client_id=None, api_key=None):
+def get_product_info(
+    product_id=None,
+    offer_id=None,
+    client_id=None,
+    api_key=None,
+    *,
+    timeout: float = 45,
+    max_attempts: int = 3,
+):
     body: dict[str, Any] = {}
     if product_id:
         try:
@@ -479,19 +551,54 @@ def get_product_info(product_id=None, offer_id=None, client_id=None, api_key=Non
         raise OzonAPIError("必须提供 product_id 或 offer_id 之一")
 
     if body.get("product_id"):
-        rows = get_product_info_list([body["product_id"]], client_id, api_key)
+        rows = get_product_info_list(
+            [body["product_id"]], client_id, api_key, timeout=timeout, max_attempts=max_attempts
+        )
         return rows[0] if rows else {}
-    result = _call_ozon_api("/v3/product/info/list", {"offer_id": [body["offer_id"]]}, client_id, api_key)
+    result = _call_ozon_api(
+        "/v3/product/info/list",
+        {"offer_id": [body["offer_id"]]},
+        client_id,
+        api_key,
+        timeout=timeout,
+        max_attempts=max_attempts,
+    )
     rows = result.get("items") or []
     return rows[0] if rows else {}
 
 
-def get_product_attributes(product_id, client_id=None, api_key=None):
+def get_product_attributes(
+    product_id,
+    client_id=None,
+    api_key=None,
+    *,
+    timeout: float = 45,
+    max_attempts: int = 3,
+):
+    return get_products_attributes(
+        [product_id],
+        client_id=client_id,
+        api_key=api_key,
+        timeout=timeout,
+        max_attempts=max_attempts,
+    )
+
+
+def get_products_attributes(
+    product_ids,
+    client_id=None,
+    api_key=None,
+    *,
+    timeout: float = 45,
+    max_attempts: int = 3,
+):
     result = _call_ozon_api(
         "/v4/product/info/attributes",
-        {"filter": {"product_id": [str(product_id)]}, "limit": 100, "last_id": ""},
+        {"filter": {"product_id": [str(product_id) for product_id in product_ids]}, "limit": 100, "last_id": ""},
         client_id,
         api_key,
+        timeout=timeout,
+        max_attempts=max_attempts,
     )
     rows = result.get("result") or result.get("items") or []
     if isinstance(rows, dict):
@@ -499,9 +606,21 @@ def get_product_attributes(product_id, client_id=None, api_key=None):
     return rows if isinstance(rows, list) else []
 
 
-def get_product_description(product_id, client_id=None, api_key=None):
+def get_product_description(
+    product_id,
+    client_id=None,
+    api_key=None,
+    *,
+    timeout: float = 45,
+    max_attempts: int = 3,
+):
     result = _call_ozon_api(
-        "/v1/product/info/description", {"product_id": int(product_id)}, client_id, api_key
+        "/v1/product/info/description",
+        {"product_id": int(product_id)},
+        client_id,
+        api_key,
+        timeout=timeout,
+        max_attempts=max_attempts,
     )
     return result.get("result", {}) or {}
 
@@ -520,6 +639,126 @@ def get_product_content_ratings(skus, client_id=None, api_key=None):
     if isinstance(result, dict):
         return result.get("products") or result.get("items") or result.get("ratings") or []
     return result if isinstance(result, list) else []
+
+
+def get_product_prices(offer_ids=None, product_ids=None, client_id=None, api_key=None, limit: int = 1000):
+    """读取商品价格明细（v5；v4/v1 同路径已 404）。
+
+    返回 items[]，每项含 price{price,old_price,marketing_seller_price,min_price,...}
+    与 commissions{...}、price_indexes{...}、marketing_actions{...}。
+    """
+    filter_body: dict[str, Any] = {"visibility": "ALL"}
+    if offer_ids:
+        offers = [str(x) for x in offer_ids if x][:1000]
+        if offers:
+            filter_body["offer_id"] = offers
+    if product_ids:
+        pids: list[int] = []
+        for pid in product_ids:
+            try:
+                pids.append(int(pid))
+            except (TypeError, ValueError):
+                continue
+        if pids:
+            filter_body["product_id"] = pids[:1000]
+    if "offer_id" not in filter_body and "product_id" not in filter_body:
+        return []
+
+    result = _call_ozon_api(
+        "/v5/product/info/prices",
+        {"filter": filter_body, "limit": min(max(int(limit), 1), 1000), "cursor": ""},
+        client_id,
+        api_key,
+    )
+    if not isinstance(result, dict):
+        return []
+    return result.get("items") or (result.get("result") or {}).get("items") or []
+
+
+def get_product_stocks(product_ids=None, offer_ids=None, client_id=None, api_key=None, limit: int = 1000):
+    """/v4/product/info/stocks 按商品分仓/类型库存。
+
+    返回 items[]，每项 stocks[]={type,present,reserved,sku,shipment_type,warehouse_ids}。
+    warehouse_ids 常为空，需按 type 与仓库列表 warehouse_type 对应映射。
+    """
+    filter_body: dict[str, Any] = {}
+    if product_ids:
+        pids: list[int] = []
+        for pid in product_ids:
+            try:
+                pids.append(int(pid))
+            except (TypeError, ValueError):
+                continue
+        if pids:
+            filter_body["product_id"] = pids[:1000]
+    if offer_ids:
+        offers = [str(x) for x in offer_ids if x not in (None, "")][:1000]
+        if offers:
+            filter_body["offer_id"] = offers
+    if not filter_body:
+        return []
+    result = _call_ozon_api(
+        "/v4/product/info/stocks",
+        {"filter": filter_body, "limit": min(max(int(limit), 1), 1000)},
+        client_id,
+        api_key,
+    )
+    if not isinstance(result, dict):
+        return []
+    items = result.get("items") or (result.get("result") or {}).get("items") or []
+    return items if isinstance(items, list) else []
+
+
+def list_all_prices(client_id=None, api_key=None, page_size: int = 1000):
+    """游标分页拉全店价格明细。"""
+    all_items: list[dict[str, Any]] = []
+    cursor = ""
+    while True:
+        result = _call_ozon_api(
+            "/v5/product/info/prices",
+            {
+                "filter": {"visibility": "ALL"},
+                "limit": min(max(int(page_size), 1), 1000),
+                "cursor": cursor,
+            },
+            client_id,
+            api_key,
+        )
+        payload = result.get("result", {}) or {}
+        items = result.get("items") or payload.get("items") or []
+        all_items.extend(items)
+        cursor = result.get("cursor") or payload.get("cursor") or ""
+        if not cursor or not items:
+            break
+    return all_items
+
+
+def resolve_primary_sku(product_id=None, offer_id=None, client_id=None, api_key=None) -> int | None:
+    """把 product_id / offer_id 解析成 Ozon 数字主 SKU（rating-by-sku 只认数字 SKU）。"""
+    info: dict[str, Any] = {}
+    if product_id:
+        rows = get_product_info_list([product_id], client_id, api_key)
+        info = rows[0] if rows else {}
+    elif offer_id:
+        result = _call_ozon_api("/v3/product/info/list", {"offer_id": [str(offer_id)]}, client_id, api_key)
+        rows = result.get("items") or result.get("result") or []
+        info = rows[0] if rows else {}
+    if not info:
+        return None
+    for candidate in (info.get("sku"), info.get("fbo_sku"), info.get("fbs_sku")):
+        try:
+            if candidate:
+                return int(candidate)
+        except (TypeError, ValueError):
+            continue
+    for source in info.get("sources") or []:
+        try:
+            sku = int(source.get("sku"))
+        except (TypeError, ValueError):
+            continue
+        if sku:
+            return sku
+    return None
 
 
 OZON_STATUS_TO_FRONTEND = {

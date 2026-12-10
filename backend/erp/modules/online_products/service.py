@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from ...shared.ozon_client import map_ozon_status_to_frontend
 from ..store import service as store_service
+from . import category_label
 from .models import OnlineProduct
 
 # DB 列名 → 前端字段名（仅列名不同的字段）
@@ -36,6 +37,9 @@ _DB_TO_FRONTEND = {
     "ozon_status": "ozonStatus",
     "last_synced_at": "lastSyncedAt",
     "content_score": "contentScore",
+    "content_groups": "contentGroups",
+    "price_detail": "priceDetail",
+    "stocks_json": "stocks",
     "created_at": "createdAt",
     "updated_at": "updatedAt",
 }
@@ -43,7 +47,7 @@ _FRONTEND_TO_DB = {v: k for k, v in _DB_TO_FRONTEND.items()}
 
 EDITABLE_FIELDS = {
     "group", "rating", "status", "price", "originalPrice", "stock",
-    "note", "publisher", "category",
+    "note", "publisher", "category", "stocks", "priceDetail",
 }
 BATCH_EDITABLE_FIELDS = {"group", "rating", "status", "note", "publisher"}
 
@@ -84,10 +88,76 @@ def _extract_content_score(data: dict[str, Any]) -> float | None:
     return None
 
 
+def _normalize_mode(value: Any) -> str:
+    """Ozon 模式枚举 → BCS 展示口径（rfbs→rFBS、ogl→OGL、fbs→OGL、fbp→fbp）。"""
+    text = str(value or "").strip()
+    low = text.lower()
+    if low == "rfbs":
+        return "rFBS"
+    if low == "ogl":
+        return "OGL"
+    if low == "fbs":
+        return "OGL"
+    if low == "fbp":
+        return "fbp"
+    if low == "fbo":
+        return "FBO"
+    return text
+
+
+def _normalize_stocks(raw_stocks: Any) -> tuple[list[dict[str, Any]], int]:
+    """把 Ozon stocks 归一为 [{warehouseId,name,mode,stock}] + 总量。
+
+    每仓库存键兼容 present/stock/count；仓库名取 name/warehouse_name 等多键；
+    模式优先取 type/mode/warehouse_type/schema_type，缺失时按 is_rfbs/is_fbp 推导。
+    """
+    items: list[Any] = []
+    if isinstance(raw_stocks, dict):
+        items = raw_stocks.get("stocks") or []
+    elif isinstance(raw_stocks, list):
+        items = raw_stocks
+    stocks: list[dict[str, Any]] = []
+    total = 0
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        present = raw.get("present")
+        if present is None:
+            present = raw.get("stock")
+        if present is None:
+            present = raw.get("count", 0)
+        try:
+            count = int(present or 0)
+        except (TypeError, ValueError):
+            count = 0
+        warehouse_id = str(raw.get("warehouse_id") or raw.get("warehouseId") or raw.get("id") or "")
+        if not warehouse_id and isinstance(raw.get("warehouse_ids"), list) and raw["warehouse_ids"]:
+            warehouse_id = str(raw["warehouse_ids"][0])
+        raw_name = raw.get("name") or raw.get("warehouse_name") or raw.get("warehouseName") or ""
+        name = raw_name.strip() if isinstance(raw_name, str) else ""
+        mode = _normalize_mode(raw.get("type") or raw.get("mode") or raw.get("warehouse_type") or raw.get("schema_type") or "")
+        if not mode:
+            if raw.get("is_rfbs") or raw.get("isRfbs"):
+                mode = "rFBS"
+            elif raw.get("is_fbp") or raw.get("isFbp"):
+                mode = "fbp"
+        stocks.append({"warehouseId": warehouse_id, "name": name or warehouse_id, "mode": mode, "stock": count})
+        total += count
+    return stocks, total
+
+
 def from_ozon_info(
-    ozon_info: dict[str, Any], store_name: str = "", store_id: int | None = None, publisher: str = ""
+    ozon_info: dict[str, Any],
+    store_name: str = "",
+    store_id: int | None = None,
+    publisher: str = "",
+    session: Session | None = None,
 ) -> dict[str, Any]:
-    """Ozon /v3/product/info 详情 → 本地字段结构（兼容 v2/v3 两种响应格式）。"""
+    """Ozon /v3/product/info 详情 → 本地字段结构（兼容 v2/v3 两种响应格式）。
+
+    ``session`` 只用于把 description_category_id 翻成中文类目路径；不传也能工作，
+    此时 category 退回 ``Ozon类目#<id>``。
+    """
     raw_price = ozon_info.get("price")
     if isinstance(raw_price, dict):
         price = _parse_price(raw_price.get("price"))
@@ -98,14 +168,7 @@ def from_ozon_info(
         old_price = _parse_price(ozon_info.get("old_price"))
         marketing_price = _parse_price(ozon_info.get("min_price"))
 
-    raw_stocks = ozon_info.get("stocks", []) or []
-    if isinstance(raw_stocks, dict):
-        stock_list = raw_stocks.get("stocks", []) or []
-        total_present = sum(int(s.get("present", 0) or 0) for s in stock_list if isinstance(s, dict))
-    elif isinstance(raw_stocks, list):
-        total_present = sum(int(s.get("present", 0) or 0) for s in raw_stocks if isinstance(s, dict))
-    else:
-        total_present = 0
+    normalized_stocks, total_present = _normalize_stocks(ozon_info.get("stocks", []) or [])
 
     sources = ozon_info.get("sources", []) or []
     sales = sum(int(s.get("count", 0) or 0) for s in sources if isinstance(s, dict))
@@ -142,6 +205,8 @@ def from_ozon_info(
             primary_image = images[0] if isinstance(images[0], str) else (images[0].get("file_name") or "")
 
     category_id = ozon_info.get("description_category_id") or ozon_info.get("category_id", "")
+    type_id = ozon_info.get("type_id", "")
+    category_text = category_label.resolve_or_number(session, category_id, type_id)
 
     return {
         "sku": offer_id,
@@ -152,13 +217,15 @@ def from_ozon_info(
         "original_price": old_price or marketing_price,
         "sales": sales,
         "stock": total_present,
-        "category": f"Ozon类目#{category_id}" if category_id else "",
+        "stocks_json": normalized_stocks,
+        "category": category_text,
         "store": store_name,
         "publisher": publisher,
         "time": _now(),
         "product_id": ozon_product_id,
         "ozon_product_id": ozon_product_id,
         "ozon_offer_id": offer_id,
+        "sku_id": (str(ozon_info.get("sku")) if ozon_info.get("sku") not in (None, "") else None),
         "store_id": store_id,
         "ozon_status": ozon_status,
         "content_score": _extract_content_score(ozon_info),
@@ -358,8 +425,16 @@ def get_store_info(session: Session, store_id: Any = None) -> tuple[str | None, 
         if not store:
             store = store_service.find_by_store_id(session, str(store_id))
     else:
+        # 绑定即生效：优先 active 店铺；没有 active 时回退到任何带 api_key 的店铺，
+        # 不因 auth_status 停留在 pending 而把已配置凭证的店铺当成"未配置"。
         stores = store_service.find_all(session, auth_status="active")
-        store = stores[0] if stores else None
+        if stores:
+            store = stores[0]
+        else:
+            candidates = store_service.find_all(session)
+            store = next(
+                (s for s in candidates if s.api_key), None
+            )
     if not store:
         return None, None, "", None
     client_id = store.client_id or store.store_id
@@ -373,3 +448,137 @@ def _decrypt(value: str | None) -> str | None:
     from ...shared.security import decrypt_secret
 
     return decrypt_secret(value)
+
+
+# ===== 内容评级 / 价格明细规范化（BCS 式弹窗数据源） =====
+
+CONTENT_GROUP_LABELS = {
+    "media": "图片和视频",
+    "text": "描述和富文本描述",
+    "other_attributes": "其他属性",
+}
+CONTENT_GROUP_ORDER = ("media", "text", "other_attributes")
+
+
+def _num(value: Any) -> float | None:
+    try:
+        if value in (None, "", "null"):
+            return None
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def normalize_content_groups(raw_groups: Any) -> list[dict[str, Any]]:
+    """Ozon rating-by-sku 的 groups → 前端可渲染的三模块结构。"""
+    if not isinstance(raw_groups, list):
+        return []
+    groups: list[dict[str, Any]] = []
+    for raw in raw_groups:
+        if not isinstance(raw, dict):
+            continue
+        key = str(raw.get("key") or "")
+        weight = _num(raw.get("weight")) or 0.0
+        rating = _num(raw.get("rating")) or 0.0
+        conditions = []
+        for cond in raw.get("conditions") or []:
+            if not isinstance(cond, dict):
+                continue
+            conditions.append(
+                {
+                    "key": cond.get("key") or "",
+                    "description": cond.get("description") or "",
+                    "fulfilled": bool(cond.get("fulfilled")),
+                    "cost": _num(cond.get("cost")) or 0.0,
+                }
+            )
+        improve = []
+        for attr in raw.get("improve_attributes") or []:
+            if not isinstance(attr, dict):
+                continue
+            improve.append(
+                {
+                    "id": attr.get("id"),
+                    "name": attr.get("name") or "",
+                }
+            )
+        groups.append(
+            {
+                "key": key,
+                "name": CONTENT_GROUP_LABELS.get(key) or raw.get("name") or key,
+                "rawName": raw.get("name") or "",
+                "weight": weight,
+                "rating": rating,
+                "score": round(rating * weight / 100, 2),
+                "conditions": conditions,
+                "improveAttributes": improve,
+                "improveAtLeast": raw.get("improve_at_least"),
+            }
+        )
+
+    def _order(group: dict[str, Any]) -> int:
+        key = group["key"]
+        return CONTENT_GROUP_ORDER.index(key) if key in CONTENT_GROUP_ORDER else 99
+
+    groups.sort(key=_order)
+    return groups
+
+
+def content_rating_payload(sku: Any, rating: Any, raw_groups: Any, synced_at: str = "") -> dict[str, Any]:
+    groups = normalize_content_groups(raw_groups)
+    total = _num(rating)
+    if total is None and groups:
+        total = round(sum(float(g["score"]) for g in groups), 2)
+    return {
+        "sku": sku,
+        "rating": total or 0.0,
+        "groups": groups,
+        "syncedAt": synced_at or _now(),
+    }
+
+
+def price_detail_payload(item: dict[str, Any], sale_schema: str = "") -> dict[str, Any]:
+    """v5/product/info/prices 的 item → 卖家后台式价格明细。"""
+    price = item.get("price") or {}
+    commissions = item.get("commissions") or {}
+    marketing = item.get("marketing_actions") or {}
+    indexes = item.get("price_indexes") or {}
+
+    sale_price = _num(price.get("price")) or 0.0
+    schema_key = (sale_schema or "").strip().lower()
+    percent = _num(commissions.get(f"sales_percent_{schema_key}")) if schema_key else None
+    if percent is None:
+        for key in ("fbo", "fbs", "rfbs", "fbp"):
+            candidate = _num(commissions.get(f"sales_percent_{key}"))
+            if candidate is not None:
+                schema_key = key
+                percent = candidate
+                break
+    percent = percent or 0.0
+
+    external = indexes.get("external_index_data") or {}
+    ozon_index = indexes.get("ozon_index_data") or {}
+    competitor_price = _num(external.get("min_price")) or 0.0
+    valid_until = None
+    if price.get("auto_action_enabled") or marketing.get("actions"):
+        valid_until = marketing.get("current_period_to")
+
+    return {
+        "offerId": item.get("offer_id") or "",
+        "productId": item.get("product_id"),
+        "currency": price.get("currency_code") or "CNY",
+        "salePrice": sale_price,
+        "oldPrice": _num(price.get("old_price")) or 0.0,
+        "promoPrice": _num(price.get("marketing_seller_price")) or 0.0,
+        "minPrice": _num(price.get("min_price")) or 0.0,
+        "minPriceValidUntil": valid_until,
+        "commissionPercent": percent,
+        "commissionAmount": round(sale_price * percent / 100, 2),
+        "saleSchema": schema_key.upper() if schema_key else "",
+        "competitorPrice": competitor_price or None,
+        "priceIndexColor": indexes.get("color_index") or "",
+        "ozonIndexPrice": _num(ozon_index.get("min_price")),
+        "ozonIndexCurrency": ozon_index.get("min_price_currency") or "",
+        "autoActionEnabled": bool(price.get("auto_action_enabled")),
+        "syncedAt": _now(),
+    }

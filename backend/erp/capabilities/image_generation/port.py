@@ -37,7 +37,7 @@ class ImageGenerationPort:
             "prompt（图片描述，来自模板或人工改写）",
             "size（1024x1024 / 1536x1024 / 1024x1536）",
             "count（单次 1~4 张）",
-            "source_image_id（可选，重绘时的输入图）",
+            "reference_image（可选，同款参考图字节）",
         ),
         outputs=(
             "图库素材列表（asset_id / url / filename）",
@@ -45,7 +45,7 @@ class ImageGenerationPort:
             "单张耗时与失败原因",
         ),
         meta={
-            "provider": "OpenAI 兼容 /images/generations",
+            "provider": "OpenAI 兼容 /images/generations 或 /images/edits",
             "config_source": "shared.ai_config（模型管理页维护）",
             "fallback_model": OPTIONAL_IMAGE_MODEL_HINT,
             "reuses": "modules/media/ai_image.py + image_engine.py",
@@ -54,24 +54,28 @@ class ImageGenerationPort:
 
     # ---------- 健康探测 ----------
     def probe(self) -> CapabilityHealth:
-        """配置层面的真实检查：AI 配置齐全即 ready，缺 Key 则 unconfigured。"""
+        """检查图片生成配置，此处不消耗模型额度。"""
         started = time.time()
         try:
-            config = ai_config.get_ai_config()
+            config = ai_config.get_ai_config("image")
         except Exception as exc:  # noqa: BLE001
             return CapabilityHealth(state="unavailable", detail=f"读取 AI 配置失败: {exc}")
 
-        api_key = (config or {}).get("api_key")
-        base_url = ((config or {}).get("base_url") or "").rstrip("/")
-        if not api_key or not base_url:
+        model = (config.get("model") or "").strip()
+        if not all([config.get("api_key"), config.get("base_url"), model]):
             return CapabilityHealth(
                 state="unconfigured",
-                detail="未配置支持图片生成的 API（系统设置 → 模型管理）",
+                detail="在系统设置 → 模型管理 → 图片用途配置支持生图的 API 和模型。",
+            )
+        if model.lower().startswith("deepseek"):
+            return CapabilityHealth(
+                state="unconfigured",
+                detail=f"图片用途当前指向 {model}，请换成支持 /images/generations 的图片模型。",
             )
         latency = int((time.time() - started) * 1000)
         return CapabilityHealth(
             state="ready",
-            detail=f"已配置图片通道 {base_url}（模型 {config.get('model') or OPTIONAL_IMAGE_MODEL_HINT}）",
+            detail=f"图片用途已配置 {config.get('provider')} / {model}（未发起生图验证）",
             latency_ms=latency,
         )
 
@@ -84,6 +88,7 @@ class ImageGenerationPort:
         size: str = "1024x1024",
         count: int = 1,
         model: str = "",
+        reference_image: bytes | None = None,
     ) -> dict[str, Any]:
         """生成图片并入库；失败抛 CapabilityError（带可重试标记）。"""
         # 延迟导入：避免能力层在启动期反向依赖业务模块
@@ -92,7 +97,8 @@ class ImageGenerationPort:
         started = time.time()
         try:
             assets, used_model = ai_image.generate_images(
-                session, prompt, size=size, count=count, model=model
+                session, prompt, size=size, count=count, model=model,
+                **({"reference_image": reference_image} if reference_image is not None else {})
             )
         except ai_image.AIImageError as exc:
             retryable = "连接失败" in str(exc) or "HTTP 5" in str(exc)

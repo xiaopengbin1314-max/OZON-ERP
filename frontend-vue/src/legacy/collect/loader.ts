@@ -48,7 +48,9 @@ async function injectScriptCny(src: string): Promise<void> {
   }
   let text: string
   try {
-    const response = await fetch(src)
+    // cache: 'no-store' 是必须的：/legacy/collect.js 会随构建更新，
+    // 一旦命中浏览器缓存，页面就会继续跑旧逻辑（编辑弹窗的修复曾因此不生效）。
+    const response = await fetch(src, { cache: 'no-store' })
     if (!response.ok) throw new Error(String(response.status))
     text = await response.text()
   } catch {
@@ -164,6 +166,37 @@ async function loadPricingConfig(): Promise<void> {
   }
 }
 
+/**
+ * 老 collect.js 用经典 script 的顶层 `function editProduct()` 定义编辑器入口，
+ * 顶层函数声明会挂到全局作用域，但**不会**成为 window 的自有属性（严格模式下
+ * 更是取不到）。Vue 侧 OnlineProductsView 通过 `window.editProduct(...)` 调用，
+ * 若不做桥接就永远拿到 undefined，点「编辑」只会提示「共享编辑器未就绪」。
+ *
+ * 这里在老脚本注入完成后，用 eval 在同一全局作用域里把入口挂到 window 上。
+ */
+function exposeLegacyEditor(): void {
+  const w = window as any
+  if (typeof w.editProduct === 'function') return
+  try {
+    // eslint-disable-next-line no-eval
+    ;(w as any).eval(`
+      (function () {
+        if (typeof editProduct === 'function' && typeof window.editProduct !== 'function') {
+          window.editProduct = editProduct;
+        }
+        if (typeof renderCollectPage === 'function' && typeof window.renderCollectPage !== 'function') {
+          window.renderCollectPage = renderCollectPage;
+        }
+        if (typeof renderOnlineProductsPage === 'function' && typeof window.renderOnlineProductsPage !== 'function') {
+          window.renderOnlineProductsPage = renderOnlineProductsPage;
+        }
+      })();
+    `)
+  } catch (error) {
+    console.warn('[legacy] 编辑器入口桥接失败:', error)
+  }
+}
+
 export function loadLegacyCollect(): Promise<void> {
   const w = window as any
   if (w[LOADED_FLAG] && w.renderCollectPage) return Promise.resolve()
@@ -183,6 +216,9 @@ export function loadLegacyCollect(): Promise<void> {
     // 定价配置要在 product-mapping 被使用前就位（老版在 app.js 启动时加载）
     await loadPricingConfig()
     await injectScriptCny(`${LEGACY_BASE}/collect.js`)
+    // collect.js 的顶层函数声明不会成为 window 属性，必须显式桥接，
+    // 否则在线商品页的「编辑」按钮永远拿到 undefined。
+    exposeLegacyEditor()
     w[LOADED_FLAG] = true
   })().catch((error) => {
     loadPromise = null

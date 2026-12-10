@@ -53,6 +53,19 @@ dist/
 
 # Local reference extension source; never publish to this repository
 /maozi-plugin-2.4.3/
+/卖家国度-ozonAI上品助手V2.5.6.zip
+/卖家国度-ozonAI上品助手V2.5.9/
+
+# 本地调试/分析临时产物
+/tmp/
+/runtime-logs/
+/logs/
+/_tmp_*
+/tmp_*.py
+/backend/_tmp_*
+/pytest-*.log
+*.bak-*
+/rich_editor_check.png
 
 # 方案A 新底盘
 .venv/

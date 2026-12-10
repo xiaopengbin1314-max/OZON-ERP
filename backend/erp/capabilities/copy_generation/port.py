@@ -9,7 +9,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from ...shared import ai_config, ai_service
+from ...shared import ai_config, ai_protocol, ai_service
 from ..contracts import CapabilityDescriptor, CapabilityError, CapabilityHealth
 
 # 本能力支持的内容类型 → 落库 kind 的映射
@@ -53,7 +53,7 @@ class CopyGenerationPort:
             "耗时",
         ),
         meta={
-            "provider": "OpenAI 兼容 /chat/completions",
+            "provider": "OpenAI 兼容 Chat Completions / Responses",
             "config_source": "shared.ai_config（模型管理页维护）",
             "reuses": "shared/ai_service.py",
             "kinds": list(SUPPORTED_KINDS),
@@ -129,46 +129,11 @@ class CopyGenerationPort:
 
     @staticmethod
     def _call_with_prompt(system_prompt: str, text: str, *, language: str) -> str:
-        """直接走 OpenAI 兼容 chat/completions，复用 ai_config 的鉴权与 UA。"""
-        import json
-        import urllib.error
-        import urllib.request
-
         config = ai_config.get_ai_config() or {}
-        api_key = config.get("api_key")
-        base_url = (config.get("base_url") or "").rstrip("/")
-        model = config.get("model") or ""
-        if not api_key or not base_url or not model:
-            raise RuntimeError("AI 模型未配置")
-
         lang_text = {"zh": "中文", "en": "英语", "ru": "俄语"}.get(language, language)
-        payload = {
-            "model": model,
-            "messages": [
-                {"role": "system", "content": f"{system_prompt} 请用{lang_text}输出。"},
-                {"role": "user", "content": text},
-            ],
-            "max_tokens": 2000,
-            "temperature": 0.7,
-        }
-        request = urllib.request.Request(
-            f"{base_url}/chat/completions",
-            data=json.dumps(payload).encode("utf-8"),
-            headers=ai_config.ai_request_headers(api_key),
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                data = json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")[:300]
-            raise RuntimeError(f"AI API HTTP {exc.code}: {body}") from exc
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"AI API 连接失败: {exc.reason}") from exc
-
-        result = (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
-        if not result:
-            raise RuntimeError("AI 未返回有效内容")
-        return result
-
+        return ai_protocol.complete(config, [
+            {"role": "system", "content": f"{system_prompt} 请用{lang_text}输出。"},
+            {"role": "user", "content": text},
+        ], timeout=60).text
 
 copy_generation_port = CopyGenerationPort();

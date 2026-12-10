@@ -26,6 +26,9 @@ import erp.modules.catalog.models  # noqa: F401,E402
 import erp.modules.publish.models  # noqa: F401,E402
 import erp.modules.system.models  # noqa: F401,E402
 import erp.modules.orders.models  # noqa: F401,E402
+import erp.modules.content_optimizer.models  # noqa: F401,E402
+import erp.modules.rich_content.models  # noqa: F401,E402
+from erp.core import config as core_config  # noqa: E402
 from erp.core.database import Base, get_session  # noqa: E402
 from erp.modules.category.router import router as category_router  # noqa: E402
 from erp.modules.media import service as media_service  # noqa: E402
@@ -40,6 +43,8 @@ from erp.modules.ai.router import router as ai_router  # noqa: E402
 from erp.modules.dashboard.router import router as dashboard_router  # noqa: E402
 from erp.modules.system.router import router as system_router  # noqa: E402
 from erp.modules.orders.router import router as orders_router  # noqa: E402
+from erp.modules.content_optimizer.router import router as content_optimizer_router  # noqa: E402
+from erp.modules.rich_content.router import router as rich_content_router  # noqa: E402
 
 # 导入 store 的 manifest 以触发 bootstrap：它把「DB 店铺凭据 → ozon_client」和
 # 「店铺币种 → pricing」两个接缝注册上。直接 import router 会绕过 manifest，
@@ -83,6 +88,27 @@ def _modules_with_session_scope():
         pass
 
     return modules
+
+
+@pytest.fixture(autouse=True)
+def _isolate_media_hosting(monkeypatch):
+    """隔离开发机 .env 里的图片托管配置。
+
+    测试不应因为本机配置了自建图库/七牛而改变行为：否则 base64 图会被上传到
+    真实远端，公网 CDN 图也会被转存，断言和测试数据都会泄漏到外部。需要验证
+    某个存储分支的用例，在自己的 monkeypatch 里显式覆盖即可。
+    """
+    for name in (
+        "IMAGE_BASE_URL",
+        "MEDIA_UPLOAD_URL",
+        "MEDIA_PUBLIC_BASE",
+        "QINIU_ACCESS_KEY",
+        "QINIU_SECRET_KEY",
+        "QINIU_BUCKET",
+        "QINIU_DOMAIN",
+    ):
+        monkeypatch.setattr(core_config, name, "", raising=False)
+    monkeypatch.setattr(core_config, "OBJECT_STORAGE_TYPE", "local", raising=False)
 
 
 @pytest.fixture()
@@ -156,6 +182,8 @@ def api_env(tmp_path, monkeypatch):
     app.include_router(dashboard_router)
     app.include_router(system_router)
     app.include_router(orders_router)
+    app.include_router(content_optimizer_router)
+    app.include_router(rich_content_router)
     app.dependency_overrides[get_session] = override_get_session
     with TestClient(app) as client:
         yield {"client": client, "factory": factory}

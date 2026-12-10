@@ -8,13 +8,12 @@ from __future__ import annotations
 
 import json
 import re
-import urllib.error
-import urllib.request
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from ...shared.ai_config import get_ai_config
+from ...shared.ai_protocol import complete
 from . import service
 
 
@@ -35,22 +34,7 @@ def _call_ai_api(messages: list[dict[str, str]], temperature: float = 0.1) -> st
     if not config["api_key"]:
         raise ValueError("AI API Key 未配置，请在「店铺管理 > 模型管理」页面中设置")
 
-    url = f"{config['base_url']}/chat/completions"
-    payload = {
-        "model": config["model"],
-        "messages": messages,
-        "temperature": temperature,
-        "max_tokens": 1000,
-        "response_format": {"type": "json_object"},
-    }
-
-    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"))
-    req.add_header("Content-Type", "application/json")
-    req.add_header("Authorization", f"Bearer {config['api_key']}")
-
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        result = json.loads(resp.read().decode("utf-8"))
-        return result["choices"][0]["message"]["content"]
+    return complete(config, messages, temperature=temperature, max_tokens=1000, json_object=True).text
 
 
 def _build_category_list(tree: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -265,10 +249,6 @@ Ozon类目列表（格式: [二级类目ID_三级类型ID] 类目路径）:
         _save_cached_match(session, source_category, title, final_result)
         return final_result
 
-    except urllib.error.HTTPError as exc:
-        error_body = exc.read().decode("utf-8", errors="replace")
-        print(f"[AI匹配] API请求失败: HTTP {exc.code} - {error_body[:200]}")
-        return {"matched": False, "candidates": [], "reason": f"API请求失败: HTTP {exc.code}"}
     except json.JSONDecodeError as exc:
         print(f"[AI匹配] AI返回解析失败: {exc}")
         return {"matched": False, "candidates": [], "reason": f"AI返回解析失败: {exc}"}

@@ -197,6 +197,15 @@ def create_store(session: Session, **kwargs: Any) -> Store:
         raise StoreError(f"店铺ID {store_id} 已存在")
 
     api_key = kwargs.get("api_key")
+    client_id = kwargs.get("client_id") or None
+    auth_status = kwargs.get("auth_status")
+    # 绑定即生效：填了 api_key 或 client_id 的 API 店铺直接置 active。
+    # 前端/路由默认传 "pending"，这里在凭证齐全时把 pending 升级为 active；
+    # 显式传 "active" 不受影响。
+    if auth_status in (None, "", "pending") and (api_key or client_id):
+        auth_status = "active"
+    elif not auth_status:
+        auth_status = "pending"
     store = Store(
         store_id=store_id,
         alias=alias,
@@ -204,9 +213,9 @@ def create_store(session: Session, **kwargs: Any) -> Store:
         store_group=kwargs.get("store_group") or "默认",
         notify_on=1 if kwargs.get("notify_on") else 0,
         auth_type="api" if kwargs.get("auth_type", "api") == "api" else "cookie",
-        client_id=kwargs.get("client_id") or None,
+        client_id=client_id,
         api_key=encrypt_secret(api_key) if api_key else None,
-        auth_status=kwargs.get("auth_status") or "pending",
+        auth_status=auth_status,
         auth_time=kwargs.get("auth_time"),
         account_id=kwargs.get("account_id"),
     )
@@ -240,6 +249,10 @@ def update_store(session: Session, store_pk: int, updates: dict[str, Any]) -> St
     api_key = updates.get("api_key")
     if api_key:  # 掩码占位符/空值不改密钥
         store.api_key = encrypt_secret(str(api_key))
+        # 绑定即生效：补填/更换 API Key 时自动激活（显式传 authStatus 时不覆盖）。
+        if updates.get("auth_status") is None:
+            store.auth_status = "active"
+            store.auth_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     for field in UPDATE_FIELDS:
         if field not in updates:
@@ -369,6 +382,8 @@ def get_store_credentials(session: Session, store_id: Any = None) -> tuple[str |
     if store_id not in (None, ""):
         store = resolve_store(session, store_id)
     else:
+        # 绑定即生效：优先 active，无 active 回退到任何配置了 client_id+api_key 的店铺，
+        # 不因 auth_status 停留在 pending 而取不到凭证。
         store = session.scalar(
             select(Store)
             .where(
@@ -379,6 +394,16 @@ def get_store_credentials(session: Session, store_id: Any = None) -> tuple[str |
             .order_by(Store.id.asc())
             .limit(1)
         )
+        if not store:
+            store = session.scalar(
+                select(Store)
+                .where(
+                    Store.client_id.is_not(None),
+                    Store.api_key.is_not(None),
+                )
+                .order_by(Store.id.asc())
+                .limit(1)
+            )
     if not store:
         return None, None
 

@@ -7,11 +7,14 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import urllib.error
 import urllib.request
+from uuid import uuid4
 from typing import Any
 
+from PIL import Image
 from sqlalchemy.orm import Session
 
 from ...core import config as core_config
@@ -41,15 +44,41 @@ def _read_image_bytes(item: dict[str, Any]) -> bytes | None:
     return None
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _reference_payload(fields: dict[str, Any], image_bytes: bytes) -> tuple[bytes, str]:
+    """Use the actual same-SKU photo, not a prompt-only generation fallback."""
+    if not image_bytes or len(image_bytes) > core_config.MAX_IMAGE_SIZE:
+        raise AIImageError("参考图为空或超过大小上限")
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as image:
+            fmt = {"PNG": "png", "JPEG": "jpeg", "WEBP": "webp"}.get(image.format or "")
+            if not fmt or image.width * image.height > 25_000_000:
+                raise AIImageError("参考图格式或尺寸不受支持")
+            image.verify()
+    except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise AIImageError("参考图无法解码") from exc
+    boundary = uuid4().hex
+    parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode("utf-8")
+             for key, value in fields.items()]
+    parts.extend((f'--{boundary}\r\nContent-Disposition: form-data; name="image"; filename="reference.{fmt}"\r\n'
+                  f'Content-Type: image/{fmt}\r\n\r\n'.encode("utf-8"), image_bytes, f'\r\n--{boundary}--\r\n'.encode()))
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
 def generate_images(
-    session: Session, prompt: str, size: str = "1024x1024", count: int = 1, model: str = ""
+    session: Session, prompt: str, size: str = "1024x1024", count: int = 1, model: str = "",
+    *, reference_image: bytes | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """调用图片模型生成并入库，返回 (图库素材列表, 使用的模型名)。"""
     prompt = str(prompt or "").strip()
     if not prompt:
         raise AIImageError("请输入图片描述")
 
-    config = ai_config.get_ai_config()
+    config = ai_config.get_ai_config("image")
     api_key = config.get("api_key")
     base_url = (config.get("base_url") or "").rstrip("/")
     if not api_key or not base_url:
@@ -57,28 +86,45 @@ def generate_images(
 
     count = min(max(int(count or 1), 1), 4)
     size = size if size in ALLOWED_SIZES else "1024x1024"
-    model = str(model or "").strip() or DEFAULT_MODEL
-
+    model = str(model or config.get("model") or DEFAULT_MODEL).strip()
     payload = {"model": model, "prompt": prompt, "n": count, "size": size}
+    if reference_image is not None:
+        wire, content_type = _reference_payload(payload, reference_image)
+        route = "edits"
+        opener = urllib.request.build_opener(_NoRedirect()).open
+    else:
+        wire, content_type = json.dumps(payload).encode("utf-8"), "application/json"
+        route = "generations"
+        opener = urllib.request.urlopen
     request = urllib.request.Request(
-        f"{base_url}/images/generations",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+        f"{base_url}/images/{route}", data=wire,
+        headers={"Content-Type": content_type, "Authorization": f"Bearer {api_key}"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=_GENERATE_TIMEOUT) as response:
-            result = json.loads(response.read().decode("utf-8"))
+        with opener(request, timeout=_GENERATE_TIMEOUT) as response:
+            limit = (core_config.MAX_IMAGE_SIZE * 2) * count + 65536
+            body = response.read(limit + 1)
+            if len(body) > limit:
+                raise AIImageError("图片模型响应超过大小上限")
+            result = json.loads(body)
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        if reference_image is not None:
+            raise AIImageError(f"参考图生成失败 HTTP {exc.code}；请核对图片用途模型的 /images/edits 支持。") from exc
+        detail = exc.read(500).decode("utf-8", errors="replace")
         raise AIImageError(f"图片模型调用失败 HTTP {exc.code}: {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise AIImageError(f"图片模型连接失败: {exc.reason}") from exc
+    except (urllib.error.URLError, TimeoutError) as exc:
+        raise AIImageError("图片模型连接失败或超时") from exc
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise AIImageError("图片模型未返回有效 JSON") from exc
+    rows = result.get("data") if isinstance(result, dict) else None
+    if not isinstance(rows, list):
+        raise AIImageError("图片模型未返回图片列表")
 
     assets: list[dict[str, Any]] = []
-    for index, item in enumerate(result.get("data") or []):
+    for index, item in enumerate(rows[:count]):
         try:
             image_data = _read_image_bytes(item)
-            if not image_data:
+            if not image_data or len(image_data) > core_config.MAX_IMAGE_SIZE:
                 continue
             asset = service.save_upload(
                 session,

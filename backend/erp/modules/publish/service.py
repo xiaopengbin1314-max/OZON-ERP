@@ -121,7 +121,10 @@ def _resolve_image_template(session):
         return None, ''
     try:
         from ..media import service as media_service
-        rows = media_service.list_templates(session)
+        rows = media_service.list_templates(session, kind="retouch")
+        if not rows:
+            # 没有专用改图模板时，退回到水印模板（同样带 enableWatermark + watermarkOptions）
+            rows = media_service.list_templates(session, kind="watermark")
     except Exception:
         return None, ''
     for row in rows or []:

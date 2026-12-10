@@ -47,6 +47,22 @@ def _reconcile_shared_switch_queue() -> None:
 
 
 @app.on_event("startup")
+def _reconcile_content_optimizer_batches() -> None:
+    """Mark durable optimization work interrupted after a process restart."""
+    try:
+        from sqlalchemy.orm import sessionmaker
+        from .core.database import engine
+        from .modules.content_optimizer import batch
+
+        factory = sessionmaker(bind=engine(), expire_on_commit=False)
+        count = batch.mark_interrupted(factory)
+        if count:
+            print(f"[内容优化] ERP 重启核对：{count} 个商品任务标记为中断")
+    except Exception as exc:  # noqa: BLE001 - old DBs may not have migration yet
+        print(f"[内容优化] 启动核对跳过: {exc}")
+
+
+@app.on_event("startup")
 def _start_publish_poller() -> None:
     """后台定时轮询处理中的发布任务。
 
@@ -110,8 +126,12 @@ if (FRONTEND_DIST_DIR / "assets").is_dir():
 @app.middleware("http")
 async def disable_frontend_cache(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path == "/" or request.url.path.startswith("/assets/"):
-        response.headers["Cache-Control"] = "no-store"
+    path = request.url.path
+    if path == "/" or path.startswith(("/assets/", "/legacy/")):
+        # /legacy/* 是老版采集/编辑器脚本，随前端构建更新；若被浏览器缓存，
+        # 重建后用户仍会跑旧逻辑（曾导致编辑弹窗修复不生效），这里统一禁用缓存。
+        response.headers["Cache-Control"] = "no-store, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
     return response
 
 
@@ -175,4 +195,6 @@ def index(frontend_path: str) -> FileResponse:
     candidate = FRONTEND_DIST_DIR / frontend_path
     if frontend_path and candidate.is_file() and candidate.is_relative_to(FRONTEND_DIST_DIR):
         return FileResponse(candidate)
-    return FileResponse(index_file)
+    # 入口 HTML 不缓存：前端重新构建后普通刷新（F5）即可拿到新的 assets 指纹，
+    # 否则浏览器会继续用旧 bundle，界面看起来像没更新。
+    return FileResponse(index_file, headers={"Cache-Control": "no-store, must-revalidate"})

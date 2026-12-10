@@ -90,6 +90,32 @@ def _process_single_image(url: Any, base_url: str) -> tuple[str | None, str]:
     return None, f'不支持的图片格式: {url[:60]}'
 
 
+def _template_logo_bytes(template_config: dict[str, Any] | None) -> bytes | None:
+    """按模板配置取图片水印底图字节。
+
+    历史缺陷：``image_engine.process_image_bytes`` 的图片水印分支要求
+    ``logo_asset`` 非空（image_engine.py:289），但本模块与预览接口原先都没传，
+    导致「图片水印」在预览和上架两条链路里都被静默跳过，用户以为开了却没效果。
+    """
+    if not template_config:
+        return None
+    if not bool(template_config.get('enableWatermark')):
+        return None
+    if str(template_config.get('watermarkType') or 'text') != 'image':
+        return None
+    url = str(template_config.get('imageWatermarkUrl') or '').strip()
+    if not url:
+        options = template_config.get('watermarkOptions')
+        if isinstance(options, dict):
+            url = str(options.get('imageWatermarkUrl') or '').strip()
+    if not url or url.startswith('blob:'):
+        return None
+    try:
+        return media_images.fetch_image_bytes(url)
+    except Exception:  # noqa: BLE001 - 底图取不到就退化为无水印
+        return None
+
+
 def _apply_template(url: str, base_url: str, template_config: dict[str, Any] | None) -> tuple[str | None, str]:
     """把模板配置应用到一张图片：下载 → 处理 → 存回，返回 (新URL, 错误)。"""
     if not template_config:
@@ -98,7 +124,9 @@ def _apply_template(url: str, base_url: str, template_config: dict[str, Any] | N
     if not raw:
         return None, ''
     try:
-        processed = image_engine.process_image_bytes(raw, template_config)
+        processed = image_engine.process_image_bytes(
+            raw, template_config, logo_asset=_template_logo_bytes(template_config)
+        )
     except Exception as exc:  # noqa: BLE001 - 处理失败则回退原图
         return None, f'改图失败: {type(exc).__name__}: {str(exc)[:80]}'
     new_url = media_images.store_processed_image(processed, base_url)

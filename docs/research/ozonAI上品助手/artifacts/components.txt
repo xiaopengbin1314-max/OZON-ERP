@@ -1,0 +1,21 @@
+
+## index.ts.js: 39 components
+Widget, OzonListHost, CrawlOverlay, CrawlRecordsModal, ShopList, OperateCards, FilterBar, VariantLoadProgress, SkuPagination, SkuTable, ScheduleShelveDialog, QuickShelveModal, SuffixRow, TemplateShopCard, BrandSearchInput, TemplateRuleCard, TemplateAiRow, BatchStockModal, TemplateEditModal, ExchangeRateModal, GoodsNoPrefixModal, BatchSalePriceModal, BatchOldPriceModal, BatchMinPriceModal, BatchPackSettingModal, SearchSourceModal, SettingsModal, CategoryTreePickerDialog, SelectionRangeField, SelectionRuleEditorModal, FabBlockModal, AiAutoSelectCategoryPicker, AiAutoSelectShopPanel, ProfitCalcForm, AiAutoSelectModal, AiAutoSelectImagePreview, AiAutoSelectOzonSubmitModal, AiAutoSelectResultModal, App
+
+## index.ts2.js: 0 components
+
+
+## pluginCheckbox.js: 37 components
+ImageDownloadOverlay, QsAntSelect, QsHelpTip, ShopSelectCard, ManageSourceInfoDialog, GoodsNoBatchSettingModal, LinkPriceBatchSettingModal, VirtualRows, ValidationWarningModal, OzonSubmitResultModal, ListingCopyAiButtons, ListingCopyQuotaRow, ListingCopyRewriteDialog, MediaUpload, ColorSampleUpload, ShopPresetSelect, ShopPresetModal, ProfitDetailCard, BatchManufacturerSizeModal, CspSafeImg, CategoryConfirmBeforeAiFillModal, ThemeTagInput, WorkbenchPage, ImageCropDialog, YiketuEditorDialog, PhotoRetouchingDialog, ImageQueueDownloadBtn, ImageQueueEditMenu, ImageQueuePage, RefImagePickerModal, VideoFramePromptEditor, ImageToVideoPanel, VideoQueuePage, AiProcessStepBlock, MaxVariantCountSelect, SettingsPage, AiCollectModal
+
+## vendor.js: 177 components
+arrow-down, arrow-left, arrow-right, arrow-up, back, calendar, caret-right, caret-top, check, circle-check-filled, circle-check, circle-close-filled, circle-close, clock, close, d-arrow-left, d-arrow-right, delete, document, full-screen, hide, info-filled, loading, minus, more-filled, more, picture-filled, plus, question-filled, refresh-left, refresh-right, scale-to-original, search, sort-down, sort-up, star-filled, star, success-filled, view, warning-filled, zoom-in, zoom-out, icon, badge, message, affix, alert, form, form-item, popper, arrow, trigger, content, tooltip, input, thumb, bar, scrollbar, autocomplete, avatar, backtop, breadcrumb, breadcrumb-item, button, button-group, picker-range-trigger, picker, basic-time-spinner, panel-time-pick, panel-time-range, tag, date-table, select-controller, card, carousel, carousel-item, checkbox, checkbox-button, checkbox-group, radio, radio-button, radio-group, node, menu, index, cascader, check-tag, row, col, collapse-transition, collapse, collapse-item, alpha-slider, hue-slider, predefine, sv-panel, color-picker-panel, color-picker, container, aside, footer, header, main, statistic, countdown, basic-date-table, basic-month-table, basic-quarter-table, basic-year-table, panel-date-pick, panel-date-range, panel-month-range, panel-year-range, panel-quarter-range, descriptions-row, description, dialog-content, dialog, divider, drawer, img-empty, empty, image-viewer, image, input-number, input-tag, input-otp, link, menu-collapse-transition, menu-item, menu-item-group, page-header, prev, next, sizes, jumper, total, pager, popconfirm, progress, rate, result, skeleton-item, skeleton, slider, steps, item, switch, td-wrapper, table, tab-bar, tab-pane, text, time-select, timeline-item, transfer-panel, transfer, tree-node, tree, upload-list, upload-dragger, upload-content, upload, watermark, mask, tour, step, anchor, anchor-link, segmented, mention-dropdown, mention, splitter, split-bar, split-panel, popover, notification
+
+## index.html.js: 1 components
+App
+
+## pddJingpuHandoffApp.js: 0 components
+
+
+## ozon-highlights-batch-delete.ts.js: 1 components
+HighlightsBatchDeleteModal

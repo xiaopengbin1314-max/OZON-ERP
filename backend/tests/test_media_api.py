@@ -78,5 +78,52 @@ def test_watermark_template_crud_and_default_exclusive(api_client):
     assert api_client.get("/api/media/watermark/templates").json()["total"] == 1
 
 
+def test_watermark_and_retouch_templates_do_not_mix(api_client):
+    """水印模板页与 AI 改图模板页共用一张表，但列表必须按 kind 隔离。"""
+    watermark = api_client.post(
+        "/api/media/watermark/templates",
+        json={
+            "name": "水印-右下",
+            "config": {"kind": "watermark", "textContent": "ОРИГИНАЛ", "position": "bottom-right"},
+        },
+    )
+    assert watermark.status_code == 200, watermark.text
+    assert watermark.json()["config"]["kind"] == "watermark"
+
+    retouch = api_client.post(
+        "/api/media/watermark/templates",
+        json={
+            "name": "改图-放大",
+            "config": {"kind": "retouch", "enableZoom": True, "zoomScale": 1.2},
+        },
+    )
+    assert retouch.status_code == 200, retouch.text
+
+    # 历史数据没有 kind，只能靠改图专有键反推
+    legacy = api_client.post(
+        "/api/media/watermark/templates",
+        json={"name": "旧改图模板", "config": {"enableBorder": True, "borderColor": "black"}},
+    )
+    assert legacy.status_code == 200, legacy.text
+    assert legacy.json()["config"]["kind"] == "retouch"
+
+    all_rows = api_client.get("/api/media/watermark/templates").json()["list"]
+    assert {row["name"] for row in all_rows} == {"水印-右下", "改图-放大", "旧改图模板"}
+
+    watermark_rows = api_client.get("/api/media/watermark/templates?kind=watermark").json()["list"]
+    assert [row["name"] for row in watermark_rows] == ["水印-右下"]
+
+    retouch_rows = api_client.get("/api/media/watermark/templates?kind=retouch").json()["list"]
+    assert {row["name"] for row in retouch_rows} == {"改图-放大", "旧改图模板"}
+
+    # 更新时不允许把已有归属改丢
+    renamed = api_client.put(
+        f"/api/media/watermark/templates/{watermark.json()['id']}",
+        json={"name": "水印-改名", "config": {"textContent": "NEW"}},
+    )
+    assert renamed.status_code == 200
+    assert renamed.json()["config"]["kind"] == "watermark"
+
+
 def io_bytes(data: bytes):
     return data

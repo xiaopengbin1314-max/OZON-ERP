@@ -122,7 +122,7 @@ def test_ai_image_generate_requires_api_key(api_client, monkeypatch):
     """未配置 API Key 时应给出明确指引，而不是 500。"""
     from erp.shared import ai_config
 
-    monkeypatch.setattr(ai_config, "get_ai_config", lambda: {"api_key": "", "base_url": ""})
+    monkeypatch.setattr(ai_config, "get_ai_config", lambda *args, **kwargs: {"api_key": "", "base_url": ""})
     response = api_client.post(
         "/api/media/ai/images/generate", json={"prompt": "a product photo"}
     )
@@ -133,7 +133,7 @@ def test_ai_image_generate_requires_api_key(api_client, monkeypatch):
 def test_ai_image_legacy_path_alias(api_client, monkeypatch):
     from erp.shared import ai_config
 
-    monkeypatch.setattr(ai_config, "get_ai_config", lambda: {"api_key": "", "base_url": ""})
+    monkeypatch.setattr(ai_config, "get_ai_config", lambda *args, **kwargs: {"api_key": "", "base_url": ""})
     response = api_client.post("/api/ai/images/generate", json={"prompt": "test"})
     assert response.status_code == 400
     assert "模型管理" in response.json()["detail"]

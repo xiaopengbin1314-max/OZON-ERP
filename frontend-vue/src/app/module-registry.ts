@@ -108,6 +108,22 @@ export const navigationGroups: Array<{
     ],
   },
   {
+    label: '模板管理',
+    order: 25,
+    items: [
+      {
+        label: '模板中心',
+        path: '',
+        icon: 'layout-template',
+        order: 0,
+        children: [
+          { label: '商品模板', path: '/templates', icon: 'layout-template', order: 0 },
+          { label: '水印模板', path: '/watermark-templates', icon: 'stamp', order: 1 },
+        ],
+      },
+    ],
+  },
+  {
     label: '系统设置',
     order: 30,
     items: [
@@ -120,7 +136,6 @@ export const navigationGroups: Array<{
           { label: '账户明细', path: '/account-detail', icon: 'receipt', order: 0 },
           { label: '绑定店铺', path: '/stores', icon: 'link', order: 1 },
           { label: '模型管理', path: '/models', icon: 'brain', order: 2 },
-          { label: '商品模板', path: '/templates', icon: 'layout-template', order: 3 },
         ],
       },
       // 新架构新增：旧版没有模块健康页，保留入口便于排查连接状态

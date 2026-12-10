@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 在线商品管理页 - Online Products Page
  * 支持商品状态管理、批量操作、监控、同步等功能
  */
@@ -717,6 +717,9 @@ async function editOnlineProductCard(id) {
     Toast.show(response?.msg || 'Ozon 商品读取失败', 'error');
     return;
   }
+  if (response.data?._offlineDraft) {
+    Toast.show('Ozon 读取超时，已用本地镜像打开只读草稿；恢复网络后请重新打开再更新', 'info');
+  }
   await editProduct(String(id), {
     product: response.data,
     editorMode: 'online',
@@ -726,6 +729,10 @@ async function editOnlineProductCard(id) {
 
 /** 在线编辑保存器：只更新 Ozon，不写入采集箱。 */
 async function saveOnlineEditorProduct(product, id) {
+  if (product?._offlineDraft) {
+    Toast.show('当前是本地只读草稿，未从 Ozon 读取到完整数据；请恢复网络后重新打开再更新', 'error');
+    return;
+  }
   const buttons = document.querySelectorAll('.modal-footer .btn');
   buttons.forEach(button => { button.disabled = true; });
   try {

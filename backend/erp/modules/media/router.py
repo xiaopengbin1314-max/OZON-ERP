@@ -233,11 +233,13 @@ def _proxy_image(url: str) -> Response:
 
 # ---------- 水印模板 ----------
 
-@router.get("/watermark/templates", summary="水印模板列表")
+@router.get("/watermark/templates", summary="水印/改图模板列表")
 def list_watermark_templates(
-    keyword: str = "", session: Session = Depends(get_session)
+    keyword: str = "",
+    kind: str = "",
+    session: Session = Depends(get_session),
 ) -> dict[str, object]:
-    items = service.list_templates(session, keyword=keyword)
+    items = service.list_templates(session, keyword=keyword, kind=kind or None)
     return {"list": [service.template_dict(item) for item in items], "total": len(items)}
 
 
@@ -296,8 +298,14 @@ def delete_watermark_template(
 async def image_engine_preview(
     file: UploadFile = File(...),
     config_json: str = Form("{}"),
+    logo_file: UploadFile | None = File(None),
 ):
-    """上传一张图 + 模板配置 JSON，返回处理后图片。用于模板编辑页实时预览。"""
+    """上传一张图 + 模板配置 JSON，返回处理后图片。用于模板编辑页实时预览。
+
+    图片水印需要真实底图字节，配置里的 ``imageWatermarkUrl`` 是浏览器侧
+    （可能是 blob:/data:/本地路径）地址，后端不能直接下载，故单独用
+    ``logo_file`` 上传。未传且配置里给了可下载 URL 时，后端尝试自行拉取。
+    """
     from . import image_engine
 
     raw = await file.read()
@@ -310,11 +318,43 @@ async def image_engine_preview(
         config = _json.loads(config_json) if config_json else {}
     except ValueError:
         raise HTTPException(status_code=422, detail="config_json 不是合法 JSON") from None
+
+    logo_asset: bytes | None = None
+    if logo_file is not None:
+        logo_asset = await logo_file.read()
+        if logo_asset and len(logo_asset) > 10 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="水印底图超过 10MB")
+    if not logo_asset:
+        logo_asset = _load_logo_from_config(config)
+
     try:
-        out = image_engine.process_image_bytes(raw, config)
+        out = image_engine.process_image_bytes(raw, config, logo_asset=logo_asset)
     except image_engine.ImageEngineError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return Response(content=out, media_type="image/webp")
+
+
+def _load_logo_from_config(config: dict[str, Any]) -> bytes | None:
+    """按配置里的 imageWatermarkUrl 取水印底图字节；取不到返回 None。
+
+    只接受后端可访问的来源：data: base64、/api/media/files/xxx 本地文件、
+    以及公网 http(s)。浏览器侧 blob: 地址一律取不到，交给前端改传 logo_file。
+    """
+    if not isinstance(config, dict):
+        return None
+    url = str(config.get("imageWatermarkUrl") or "").strip()
+    if not url:
+        options = config.get("watermarkOptions")
+        if isinstance(options, dict):
+            url = str(options.get("imageWatermarkUrl") or "").strip()
+    if not url:
+        return None
+    if url.startswith("blob:"):
+        return None
+    try:
+        return images_service.fetch_image_bytes(url)
+    except Exception:  # noqa: BLE001 - 底图取不到就不画图片水印
+        return None
 
 
 @router.get("/image-engine/options", summary="改图引擎支持的选项（前端渲染表单用）")

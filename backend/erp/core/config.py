@@ -53,6 +53,19 @@ QINIU_ACCESS_KEY = os.getenv("QINIU_ACCESS_KEY", "").strip()
 QINIU_SECRET_KEY = os.getenv("QINIU_SECRET_KEY", "").strip()
 QINIU_BUCKET = os.getenv("QINIU_BUCKET", "").strip()
 QINIU_DOMAIN = os.getenv("QINIU_DOMAIN", "").strip()
+# 自建图库/对象站：把文件推到对方提供的上传地址，再按公开域名拼直链。
+# MEDIA_UPLOAD_URL 支持 {filename} 占位（WebDAV 目录式 PUT）或作为固定上传接口。
+MEDIA_UPLOAD_URL = os.getenv("MEDIA_UPLOAD_URL", "").strip()
+MEDIA_UPLOAD_METHOD = os.getenv("MEDIA_UPLOAD_METHOD", "PUT").strip().upper()
+MEDIA_UPLOAD_TOKEN = os.getenv("MEDIA_UPLOAD_TOKEN", "").strip()
+MEDIA_UPLOAD_FIELD = os.getenv("MEDIA_UPLOAD_FIELD", "file").strip() or "file"
+# 鉴权头形态：默认 Authorization: Bearer <token>；对方要 X-Upload-Token 这类
+# 自定义头时，把 MEDIA_UPLOAD_TOKEN_HEADER 改成头名、TOKEN_PREFIX 置空即可。
+MEDIA_UPLOAD_TOKEN_HEADER = os.getenv("MEDIA_UPLOAD_TOKEN_HEADER", "Authorization").strip() or "Authorization"
+MEDIA_UPLOAD_TOKEN_PREFIX = os.getenv("MEDIA_UPLOAD_TOKEN_PREFIX", "Bearer ").strip() if os.getenv("MEDIA_UPLOAD_TOKEN_PREFIX") is not None else "Bearer "
+# 固定上传接口的附加查询串（如 obj 前缀 prefix=goods），原样拼到 URL 后面。
+MEDIA_UPLOAD_QUERY = os.getenv("MEDIA_UPLOAD_QUERY", "").strip()
+MEDIA_PUBLIC_BASE = os.getenv("MEDIA_PUBLIC_BASE", "").strip()
 PUBLIC_CDN_DOMAINS = ("alicdn.com", "taobaocdn.com", "tbcdn.cn", "ozoncdn.ru")
 
 

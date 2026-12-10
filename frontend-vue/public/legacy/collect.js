@@ -1160,7 +1160,12 @@ async function editProduct(id, opts = {}) {
       { text: 'AI套图生成', class: 'btn-ghost-purple maoz-btn-footer-ai', align: 'left', html: '<i data-lucide="image" style="width:14px;height:14px;"></i> AI套图生成', onClick: () => Toast.show('AI套图服务就绪', 'info') },
       { text: '取消并关闭', class: 'btn-ghost', align: 'right' },
       ...(opts.editorMode === 'online'
-        ? [{ text: '更新到 Ozon', class: 'btn-primary-purple', align: 'right', onClick: () => saveOnlineEditorProduct(product, id) }]
+        ? [{ text: '更新到 Ozon', class: 'btn-primary-purple', align: 'right', onClick: () => {
+            if (typeof window.saveOnlineEditorProduct === 'function') {
+              return window.saveOnlineEditorProduct(product, id);
+            }
+            Toast.show('在线编辑器保存器未就绪，请刷新页面后重试', 'error');
+          } }]
         : [
             { text: '保存修改', class: 'btn-secondary', align: 'right', onClick: () => saveProductData(product) },
             { text: '上架至OZON', class: 'btn-primary-purple', align: 'right', onClick: () => saveAndPublish(product, id) },
@@ -1217,16 +1222,61 @@ async function editProduct(id, opts = {}) {
       } else {
         // 无类目时也渲染单SKU表格（通用字段：价格/库存/货号等不依赖类目）
         generateSkuTable();
-        // 同时自动触发AI智能匹配
         const breadcrumb = document.getElementById('editCategoryBreadcrumb');
-        if (breadcrumb) breadcrumb.textContent = 'AI匹配中...';
-        aiMatchCategoryForProduct();
+        if (product._offlineDraft) {
+          // 本地只读草稿没有 Ozon 类目 ID，不能自动匹配，否则会用
+          // undefined 请求类目属性（400）；保留本地类目名称即可。
+          if (breadcrumb) breadcrumb.textContent = product.category || '本地草稿（类目未同步）';
+        } else {
+          // 同时自动触发AI智能匹配
+          if (breadcrumb) breadcrumb.textContent = 'AI匹配中...';
+          aiMatchCategoryForProduct();
+        }
       }
       // 绑定侧边栏 1688分销+ 弹窗
       bindSourcePopoverEvents();
     }
   });
 }
+
+/**
+ * 在线编辑保存器：Vue 在线商品页只加载 collect.js，不加载 online-products.js，
+ * 因此这里必须提供全局实现；老页面若已加载 online-products.js，会由后者同名
+ * 函数覆盖（两者逻辑保持一致）。
+ */
+async function saveOnlineEditorProduct(product, id) {
+  if (product?._offlineDraft) {
+    Toast.show('当前是本地只读草稿，未从 Ozon 读取到完整数据；请恢复网络后重新打开再更新', 'error');
+    return;
+  }
+  const buttons = document.querySelectorAll('.modal-footer .btn');
+  buttons.forEach(button => { button.disabled = true; });
+  try {
+    collectEditFormToProduct(product, { skipValidation: true });
+    const validation = ProductMapping.validateForPublish(product);
+    if (!validation.valid) {
+      Toast.show('更新校验失败：\n' + validation.errors.join('\n'), 'error');
+      return;
+    }
+    const response = await Api.saveOnlineProductEditData(id, product);
+    if (!response || response.code !== 200) {
+      throw new Error(response?.msg || 'Ozon 更新失败');
+    }
+    if (typeof Modal !== 'undefined' && typeof Modal.forceClose === 'function') {
+      await Modal.forceClose();
+    }
+    if (typeof reloadOnlineProducts === 'function') await reloadOnlineProducts();
+    if (typeof filterOnlineProducts === 'function') filterOnlineProducts();
+    // Vue 页面监听这个事件刷新列表；老页面没有监听时不影响。
+    window.dispatchEvent(new CustomEvent('online-products:refresh'));
+    Toast.show('已提交 Ozon 更新；Ozon 处理完成后点击“同步”回读最新状态', 'success');
+  } catch (error) {
+    Toast.show('更新失败：' + (error?.message || error), 'error');
+  } finally {
+    buttons.forEach(button => { button.disabled = false; });
+  }
+}
+window.saveOnlineEditorProduct = saveOnlineEditorProduct;
 
 /**
  * 动态加载已授权/绑定店铺列表，填充到「上架店铺」下拉框
@@ -1577,7 +1627,16 @@ function scrollToSection(section) {
   const el = document.getElementById(targetId) || document.getElementById('section-' + section);
   const content = document.getElementById('editContent');
   if (el && content) {
-    content.scrollTo({ top: el.offsetTop - 12, behavior: 'smooth' });
+    // 末尾面板（「其它」）的 offsetTop 往往大于可滚动的最大距离，
+    // 直接 scrollTo(offsetTop - 12) 会被浏览器夹到 maxScroll，但 smooth 动画
+    // 在过程中可能被后续滚动事件打断，导致看起来"没跳过去"。这里先 clamp 目标。
+    const maxScroll = Math.max(0, content.scrollHeight - content.clientHeight);
+    const top = Math.max(0, Math.min(el.offsetTop - 12, maxScroll));
+    content.scrollTo({ top, behavior: 'smooth' });
+    // 点击时立即乐观高亮，避免等待滚动动画结束（末尾面板触底判据需要滚动到底才成立）。
+    document.querySelectorAll('.scroll-menu-nav__item').forEach(a => {
+      a.classList.toggle('is-active', a.dataset.section === section);
+    });
   }
 }
 
@@ -1588,13 +1647,22 @@ function updateActiveAnchor() {
   if (!content) return;
 
   const scrollTop = content.scrollTop;
-  let activeSection = 'basic';
+  const maxScroll = Math.max(0, content.scrollHeight - content.clientHeight);
+  const probe = scrollTop + Math.min(content.clientHeight * 0.4, 240);
+  const panels = Array.from(document.querySelectorAll('.edit-panel[data-panel]'));
+  let activeSection = panels.length ? panels[0].dataset.panel : 'basic';
 
-  document.querySelectorAll('.edit-panel[data-panel]').forEach(panel => {
-    if (panel.offsetTop - 50 <= scrollTop) {
-      activeSection = panel.dataset.panel;
-    }
-  });
+  // 触底时强制选中最后一个面板：末尾面板高度小于可视区时其 offsetTop 永远大于可滚动的最大距离，
+  // 旧判据 offsetTop - 50 <= scrollTop 会导致「其它」永远无法高亮。
+  if (maxScroll > 0 && scrollTop >= maxScroll - 4 && panels.length) {
+    activeSection = panels[panels.length - 1].dataset.panel;
+  } else {
+    panels.forEach(panel => {
+      if (panel.offsetTop <= probe) {
+        activeSection = panel.dataset.panel;
+      }
+    });
+  }
 
   anchors.forEach(a => {
     a.classList.toggle('is-active', a.dataset.section === activeSection);
@@ -7507,10 +7575,7 @@ async function openRichEditorModal() {
         <span style="font-size:12px;color:#64748b;" id="richEditorStatus">加载中...</span>
       </div>
       <div style="display:flex;gap:6px;">
-        <button data-act="load" style="padding:7px 14px;background:#fff;color:#0f172a;border:1px solid #e2e8f0;border-radius:8px;font-size:13px;cursor:pointer;">从字段加载 JSON</button>
-        <button data-act="save" style="padding:7px 14px;background:#00a046;color:#fff;border:none;border-radius:8px;font-size:13px;cursor:pointer;font-weight:500;">保存到字段</button>
-        <button data-act="copy" style="padding:7px 14px;background:#fff;color:#0f172a;border:1px solid #e2e8f0;border-radius:8px;font-size:13px;cursor:pointer;">复制 JSON</button>
-        <button data-act="paste" style="padding:7px 14px;background:#fff;color:#0f172a;border:1px solid #e2e8f0;border-radius:8px;font-size:13px;cursor:pointer;">粘贴 JSON</button>
+        <button data-act="load" title="放弃当前编辑，重新读取字段里已保存的 JSON" style="padding:7px 14px;background:#fff;color:#0f172a;border:1px solid #e2e8f0;border-radius:8px;font-size:13px;cursor:pointer;">重新加载字段</button>
         <button data-act="close" style="padding:7px 14px;background:#fff;color:#475569;border:1px solid #e2e8f0;border-radius:8px;font-size:13px;cursor:pointer;">关闭</button>
       </div>
     `;
@@ -7520,7 +7585,7 @@ async function openRichEditorModal() {
     const iframeWrap = document.createElement('div');
     iframeWrap.style.cssText = 'width:min(96vw,1400px);height:min(94vh,860px);background:#fff;border-radius:0 0 8px 8px;overflow:hidden;flex:1;box-shadow:0 20px 60px rgba(0,0,0,0.3);';
     const iframe = document.createElement('iframe');
-    iframe.src = 'http://localhost:5000/api/rich_content/editor';
+    iframe.src = '/api/rich_content/editor';
     iframe.style.cssText = 'width:100%;height:100%;border:none;display:block;';
     iframe.allow = 'clipboard-read; clipboard-write';
     iframe.setAttribute('referrerpolicy', 'no-referrer');
@@ -7552,6 +7617,15 @@ async function openRichEditorModal() {
           console.log('[RichEditor 父页面] 自动加载现有 JSON，长度:', existingJson.length);
           iframe.contentWindow.postMessage({ type: 'LOAD_JSON', json: existingJson }, '*');
         }
+        const _p = (typeof _editingProduct !== 'undefined' && _editingProduct) ? _editingProduct : {};
+        iframe.contentWindow.postMessage({
+          type: 'PRODUCT_CONTEXT',
+          product: {
+            title: _p.title || _p.name || '',
+            description: _p.description || '',
+            attributes: _p.attributes || {}
+          }
+        }, '*');
       } else if (msg.type === 'JSON_RESULT') {
         if (msg.json) {
           // 保存到 textarea
@@ -7561,8 +7635,6 @@ async function openRichEditorModal() {
           statusEl.textContent = '已保存到字段';
           statusEl.style.color = '#10ad44';
           setTimeout(() => { statusEl.textContent = '已就绪'; }, 1500);
-          // 同时复制到剪贴板（方便用户）
-          try { navigator.clipboard.writeText(msg.json); } catch (e) {}
         } else {
           const errMsg = msg.error || '未知错误';
           statusEl.textContent = '获取失败: ' + errMsg;
@@ -7603,46 +7675,14 @@ async function openRichEditorModal() {
         return;
       }
 
-      if (act === 'save') {
-        // 向 iframe 请求 JSON
-        const requestId = Date.now().toString();
-        iframe.contentWindow.postMessage({ type: 'GET_JSON', requestId }, '*');
-        statusEl.textContent = '获取中...';
-        statusEl.style.color = '#64748b';
-      } else if (act === 'load') {
+      if (act === 'load') {
         const json = (textarea.value || '').trim();
         if (!json) { alert('当前字段无 JSON 内容'); return; }
+        if (!confirm('重新加载会用字段里已保存的 JSON 覆盖当前编辑，确定继续？')) return;
         iframe.contentWindow.postMessage({ type: 'LOAD_JSON', json }, '*');
         statusEl.textContent = '已加载到编辑器';
         statusEl.style.color = '#10ad44';
         setTimeout(() => { statusEl.textContent = '已就绪'; }, 1500);
-      } else if (act === 'copy') {
-        // 向 iframe 请求 JSON 并复制到剪贴板
-        const requestId = Date.now().toString();
-        iframe.contentWindow.postMessage({ type: 'GET_JSON', requestId }, '*');
-        statusEl.textContent = '获取中...';
-        statusEl.style.color = '#64748b';
-      } else if (act === 'paste') {
-        try {
-          const text = await navigator.clipboard.readText();
-          if (text) {
-            // 验证是否为有效 JSON
-            try { JSON.parse(text); } catch (e) {
-              alert('剪贴板内容不是有效 JSON');
-              return;
-            }
-            textarea.value = text;
-            textarea.dispatchEvent(new Event('input', { bubbles: true }));
-            if (typeof validateAttrField === 'function') validateAttrField(textarea);
-            // 同时加载到编辑器
-            iframe.contentWindow.postMessage({ type: 'LOAD_JSON', json: text }, '*');
-            statusEl.textContent = '已粘贴';
-            statusEl.style.color = '#10ad44';
-            setTimeout(() => { statusEl.textContent = '已就绪'; }, 1500);
-          }
-        } catch (err) {
-          alert('剪贴板读取失败：' + err.message + '\n请手动粘贴到字段中');
-        }
       }
     });
 

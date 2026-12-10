@@ -166,15 +166,47 @@ def delete_asset(session: Session, asset_id: int) -> None:
 # ---------- 水印模板 ----------
 
 
-def list_templates(session: Session, keyword: str = "") -> list[WatermarkTemplate]:
+TEMPLATE_KINDS = ("watermark", "retouch")
+
+# 改图模板（retouch）独有的配置键；历史数据没有 kind 标记，只能靠这些键反推归属
+_RETOUCH_ONLY_KEYS = (
+    "enableZoom",
+    "zoomScale",
+    "enableBorder",
+    "borderColor",
+    "enablePixelPerturbation",
+    "enableAspectRatio",
+    "aspectRatioWidth",
+    "aspectRatioHeight",
+    "outputFormat",
+)
+
+
+def template_kind(config: dict[str, Any] | None) -> str:
+    """判定模板归属：优先读 config.kind，历史数据按改图专有键反推。"""
+    data = config or {}
+    kind = str(data.get("kind") or "").strip().lower()
+    if kind in TEMPLATE_KINDS:
+        return kind
+    if any(key in data for key in _RETOUCH_ONLY_KEYS):
+        return "retouch"
+    return "watermark"
+
+
+def list_templates(
+    session: Session, keyword: str = "", kind: str | None = None
+) -> list[WatermarkTemplate]:
     query = select(WatermarkTemplate)
     if keyword:
         query = query.where(WatermarkTemplate.name.ilike(f"%{keyword}%"))
-    return list(
+    rows = list(
         session.scalars(
             query.order_by(WatermarkTemplate.is_default.desc(), WatermarkTemplate.id.asc())
         )
     )
+    if kind in TEMPLATE_KINDS:
+        rows = [row for row in rows if template_kind(row.config) == kind]
+    return rows
 
 
 def _clear_default(session: Session) -> None:
@@ -192,6 +224,8 @@ def create_template(
         raise MediaError("模板名称不能为空")
     if config is None:
         raise MediaError("config 不能为空")
+    config = dict(config)
+    config.setdefault("kind", template_kind(config))
     if session.scalars(
         select(WatermarkTemplate).where(WatermarkTemplate.name == name)
     ).first():
@@ -225,7 +259,9 @@ def update_template(
             raise MediaError("模板名称已存在")
         template.name = cleaned
     if config is not None:
-        template.config = config
+        merged = dict(config)
+        merged.setdefault("kind", template_kind(template.config))
+        template.config = merged
     if is_default:
         _clear_default(session)
         template.is_default = True

@@ -161,6 +161,16 @@ def _insert_tree(session: Session, tree: list[dict[str, Any]]) -> int:
     return _walk(tree, None, 1)
 
 
+def _invalidate_category_label_index() -> None:
+    """类目树落库后让在线商品的「ID→中文路径」索引重建（失败不影响同步结果）。"""
+    try:
+        from ..online_products import category_label
+
+        category_label.invalidate()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[类目同步] 类目名索引失效失败（非致命）: {exc}")
+
+
 def sync_category_tree(session: Session, force: bool = False) -> dict[str, Any]:
     """同步 Ozon 类目树到数据库（阻塞执行；后台执行见 submit_sync_job）。"""
     global _sync_running
@@ -185,6 +195,7 @@ def sync_category_tree(session: Session, force: bool = False) -> dict[str, Any]:
             raise RuntimeError("Ozon API 返回空类目树")
 
         total = _insert_tree(session, tree)
+        _invalidate_category_label_index()
         duration = round(time.time() - start_time, 2)
         service.sync_log_update(
             session, log_id, status="success", total_count=total,

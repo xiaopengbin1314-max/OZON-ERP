@@ -6,7 +6,7 @@ import urllib.error
 
 
 
-from erp.shared import ai_config, ai_service
+from erp.shared import ai_config, ai_protocol, ai_service
 
 
 def test_request_headers_include_browser_user_agent():
@@ -33,7 +33,7 @@ def test_test_provider_connection_uses_user_agent(monkeypatch):
         def __exit__(self, *args):
             return False
 
-        def read(self):
+        def read(self, size=-1):
             return json.dumps(
                 {"model": "deepseek-v4.1-flash", "choices": [{"message": {"content": "ok"}}]}
             ).encode()
@@ -43,7 +43,7 @@ def test_test_provider_connection_uses_user_agent(monkeypatch):
         captured["url"] = request.full_url
         return FakeResponse()
 
-    monkeypatch.setattr(ai_config.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(ai_protocol, "_open", fake_urlopen)
     result = ai_config.test_provider_connection(
         "deepseek", api_key="sk-test", base_url="https://relay.example/v1", model="m1"
     )
@@ -64,13 +64,13 @@ def test_cloudflare_1010_gets_readable_message(monkeypatch):
         )
 
     class FakeErr(urllib.error.HTTPError):
-        def read(self):
+        def read(self, size=-1):
             return b"error code: 1010\n"
 
     def raise_1010(request, timeout=None):
         raise FakeErr(request.full_url, 403, "Forbidden", {}, None)
 
-    monkeypatch.setattr(ai_config.urllib.request, "urlopen", raise_1010)
+    monkeypatch.setattr(ai_protocol, "_open", raise_1010)
     result = ai_config.test_provider_connection(
         "deepseek", api_key="sk-test", base_url="https://relay.example/v1", model="m1"
     )
@@ -101,19 +101,19 @@ def test_ai_service_generate_sends_user_agent(monkeypatch):
         def __exit__(self, *args):
             return False
 
-        def read(self):
+        def read(self, size=-1):
             return json.dumps({"choices": [{"message": {"content": "Термокружка"}}]}).encode()
 
     def fake_urlopen(request, timeout=None):
         captured["headers"] = dict(request.headers)
         return FakeResponse()
 
-    monkeypatch.setattr(ai_service.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(ai_protocol, "_open", fake_urlopen)
     # 让 get_ai_config 返回一份可用配置
     monkeypatch.setattr(
         ai_service,
         "get_ai_config",
-        lambda: {"api_key": "sk-x", "base_url": "https://relay.example/v1", "model": "m1"},
+        lambda *args, **kwargs: {"api_key": "sk-x", "base_url": "https://relay.example/v1", "model": "m1"},
     )
 
     out = ai_service.generate("translate", "保温杯", {"language": "ru"})

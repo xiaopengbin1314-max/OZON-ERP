@@ -20,6 +20,8 @@ from erp.core.database import Base, engine  # noqa: E402
 from erp.modules.media import models as media_models  # noqa: F401,E402
 from erp.modules.selection import models as selection_models  # noqa: F401,E402
 from erp.modules.template import models as template_models  # noqa: F401,E402
+from erp.modules.content_optimizer import models as content_optimizer_models  # noqa: F401,E402
+from erp.modules.rich_content import models as rich_content_models  # noqa: F401,E402
 
 config = context.config
 if config.config_file_name is not None:

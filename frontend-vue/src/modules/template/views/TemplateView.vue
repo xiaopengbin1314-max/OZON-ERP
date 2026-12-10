@@ -31,7 +31,10 @@ const IMAGE_SOURCES = [
   { value: 'supplier', label: '货源图' },
 ]
 
+interface WatermarkOption { id: number; name: string; isDefault: boolean }
+
 const rows = ref<Template[]>([])
+const watermarkOptions = ref<WatermarkOption[]>([])
 const loading = ref(false)
 const busy = ref(false)
 const error = ref('')
@@ -43,6 +46,14 @@ const form = reactive({
   imagePrompt: '', imageInputSource: 'current', watermarkEnabled: false, watermarkTemplateId: '',
 })
 
+async function loadWatermarks() {
+  try {
+    const response = await http.get<{ list: WatermarkOption[] }>('/api/media/watermark/templates', {
+      params: { kind: 'watermark' },
+    })
+    watermarkOptions.value = response.data.list || []
+  } catch { watermarkOptions.value = [] }
+}
 async function load() {
   loading.value = true
   error.value = ''
@@ -94,7 +105,12 @@ async function toggleEnabled(row: Template) {
   try { await http.put(`/api/templates/${row.id}`, { enabled: !row.enabled }); await load() }
   catch (e) { toast((e as Error).message, 'error') }
 }
-onMounted(load)
+function watermarkLabel(row: Template): string {
+  if (!row.watermarkEnabled) return '关'
+  const hit = watermarkOptions.value.find((t) => String(t.id) === String(row.watermarkTemplateId || ''))
+  return hit ? hit.name : '开（未选模板）'
+}
+onMounted(() => { void load(); void loadWatermarks() })
 </script>
 
 <template>
@@ -119,7 +135,7 @@ onMounted(load)
             <td class="numeric">{{ row.defaultStock }}</td>
             <td>{{ row.aiTitleEnabled ? '开' : '关' }}</td>
             <td>{{ row.aiImageEnabled ? '开' : '关' }}</td>
-            <td>{{ row.watermarkEnabled ? '开' : '关' }}</td>
+            <td>{{ watermarkLabel(row) }}</td>
             <td class="time">{{ row.updatedAt || '-' }}</td>
             <td class="actions-col"><div class="actions">
               <button class="link" @click="openEdit(row)"><Pencil :size="12" /> 编辑</button>
@@ -148,7 +164,15 @@ onMounted(load)
             <div class="field"><label>图片来源</label><select v-model="form.imageInputSource"><option v-for="s in IMAGE_SOURCES" :key="s.value" :value="s.value">{{ s.label }}</option></select></div>
           </template>
           <label class="check"><input type="checkbox" v-model="form.watermarkEnabled" /> 启用水印</label>
-          <input v-if="form.watermarkEnabled" v-model="form.watermarkTemplateId" placeholder="水印模板 ID" />
+          <div v-if="form.watermarkEnabled" class="field">
+            <label>水印模板</label>
+            <select v-model="form.watermarkTemplateId">
+              <option value="">不使用水印模板</option>
+              <option v-for="t in watermarkOptions" :key="t.id" :value="String(t.id)">{{ t.name }}{{ t.isDefault ? '（默认）' : '' }}</option>
+            </select>
+            <small v-if="!watermarkOptions.length" class="hint">还没有水印模板，先到「模板管理 → 水印模板」创建一个。</small>
+            <small v-else class="hint">水印样式在「模板管理 → 水印模板」里维护。</small>
+          </div>
           <div class="field"><label>备注</label><textarea v-model="form.note" rows="2"></textarea></div>
         </div>
         <footer class="dialog-foot">
@@ -193,6 +217,8 @@ td small{display:block;color:#8492a6;font-size:12px;margin-top:2px}
 .dialog-body{padding:18px 20px;display:flex;flex-direction:column;gap:12px}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
 .field{display:flex;flex-direction:column;gap:6px;font-size:12px;color:#8492a6}
+.hint{color:#a0aec0;font-size:11px;line-height:1.5}
+.hint a{color:#1a73e8}
 .field input,.field select,.dialog-body textarea,.dialog-body>input{border:1px solid #dcdfe6;border-radius:6px;padding:8px 10px;font-size:13px;color:#1f2d3d;background:white;font-family:inherit;width:100%}
 .dialog-body textarea{resize:vertical;line-height:1.6}
 .check{display:flex;align-items:center;gap:8px;font-size:13px;color:#5a6a7d;cursor:pointer}

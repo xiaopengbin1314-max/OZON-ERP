@@ -2061,6 +2061,235 @@
     return html;
   }
 
+  // ===== AI / 翻译 / 上传 / 模板库 =====
+  const RC_API = '/api/rich_content';
+  let rcStatusEl = null;
+
+  function rcSetStatus(text, kind) {
+    if (!rcStatusEl) return;
+    rcStatusEl.textContent = text || '';
+    rcStatusEl.style.color = kind === 'error' ? '#dc2626' : (kind === 'ok' ? '#10ad44' : '#64748b');
+  }
+
+  async function rcFetch(path, options) {
+    const response = await fetch(RC_API + path, options);
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || ('HTTP ' + response.status));
+    return data;
+  }
+
+  function rcWidgets(widgets, mode) {
+    if (!Array.isArray(widgets) || !widgets.length) return;
+    state.content = mode === 'replace' ? widgets.slice() : state.content.concat(widgets);
+    state.selectedIndex = state.content.length - 1;
+    showBlocks();
+    renderCanvas();
+  }
+
+  function rcButton(label, handler) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = label;
+    button.style.cssText = 'margin-left:8px;padding:8px 12px;border:1px solid #d7dee8;background:#fff;border-radius:8px;font-size:13px;cursor:pointer;color:#0f172a;';
+    button.addEventListener('click', handler);
+    return button;
+  }
+
+  function rcSetupToolbar() {
+    const bar = document.querySelector('.RA-f8');
+    if (!bar || bar.dataset.rcReady === '1') return;
+    bar.dataset.rcReady = '1';
+    bar.appendChild(rcButton('AI 生成', rcOpenAi));
+    bar.appendChild(rcButton('翻译 RU', rcTranslateAll));
+    bar.appendChild(rcButton('上传图片', rcPickImages));
+    bar.appendChild(rcButton('模板库', rcOpenTemplates));
+    rcStatusEl = document.createElement('span');
+    rcStatusEl.id = 'rcToolStatus';
+    rcStatusEl.style.cssText = 'margin-left:10px;font-size:12px;color:#64748b;align-self:center;';
+    bar.appendChild(rcStatusEl);
+  }
+
+  function rcOpenAi() {
+    const old = document.getElementById('rcAiMask');
+    if (old) old.remove();
+    const mask = document.createElement('div');
+    mask.id = 'rcAiMask';
+    mask.style.cssText = 'position:fixed;inset:0;z-index:10020;background:rgba(15,23,42,.45);display:flex;align-items:center;justify-content:center;';
+    mask.innerHTML =
+      '<div style="width:min(92vw,640px);background:#fff;border-radius:16px;padding:24px;box-shadow:0 24px 64px rgba(15,23,42,.3);">' +
+        '<h3 style="margin:0 0 6px;font-size:18px;color:#0f172a;">AI 生成富内容</h3>' +
+        '<p style="margin:0 0 12px;font-size:13px;color:#64748b;">可补充商品卖点/关键词；留空则使用当前商品标题与描述。</p>' +
+        '<textarea id="rcAiInput" rows="5" placeholder="例如：冬季保暖、防水面料、可机洗、适合户外通勤" style="width:100%;box-sizing:border-box;border:1px solid #d7dee8;border-radius:10px;padding:10px;font-size:14px;resize:vertical;"></textarea>' +
+        '<div style="display:flex;align-items:center;gap:10px;margin-top:12px;">' +
+          '<label style="font-size:13px;color:#475569;">语言</label>' +
+          '<select id="rcAiLang" style="padding:7px 10px;border:1px solid #d7dee8;border-radius:8px;font-size:13px;">' +
+            '<option value="ru">俄语</option><option value="en">英语</option><option value="de">德语</option><option value="zh">中文</option>' +
+          '</select>' +
+          '<span id="rcAiMsg" style="font-size:12px;color:#64748b;"></span>' +
+        '</div>' +
+        '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:18px;">' +
+          '<button id="rcAiCancel" type="button" style="padding:8px 16px;border:1px solid #d7dee8;background:#fff;border-radius:8px;cursor:pointer;">取消</button>' +
+          '<button id="rcAiRun" type="button" style="padding:8px 16px;border:none;background:#005bff;color:#fff;border-radius:8px;cursor:pointer;">生成</button>' +
+        '</div>' +
+      '</div>';
+    document.body.appendChild(mask);
+    const close = () => mask.remove();
+    mask.querySelector('#rcAiCancel').addEventListener('click', close);
+    mask.addEventListener('click', (event) => { if (event.target === mask) close(); });
+    mask.querySelector('#rcAiRun').addEventListener('click', async () => {
+      const button = mask.querySelector('#rcAiRun');
+      const message = mask.querySelector('#rcAiMsg');
+      const ctx = state.productContext || {};
+      const extra = mask.querySelector('#rcAiInput').value.trim();
+      const description = [ctx.description || '', extra].filter(Boolean).join('\n\n');
+      if (!ctx.title && !description) {
+        message.textContent = '请先填写商品标题或描述';
+        message.style.color = '#dc2626';
+        return;
+      }
+      button.disabled = true;
+      button.textContent = '生成中...';
+      message.textContent = 'AI 正在生成，请稍候';
+      message.style.color = '#64748b';
+      try {
+        const data = await rcFetch('/ai/generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: ctx.title || '',
+            description: description,
+            attributes: ctx.attributes || {},
+            language: mask.querySelector('#rcAiLang').value,
+            imageUrls: []
+          })
+        });
+        rcWidgets(data.content, state.content.length ? 'append' : 'replace');
+        close();
+        rcSetStatus('AI 已生成 ' + (data.count || data.content.length) + ' 个模块', 'ok');
+      } catch (error) {
+        message.textContent = error.message;
+        message.style.color = '#dc2626';
+        button.disabled = false;
+        button.textContent = '生成';
+      }
+    });
+  }
+
+  async function rcTranslateAll() {
+    if (!state.content.length) { rcSetStatus('画布为空，无需翻译', 'error'); return; }
+    if (!confirm('将把画布内所有文本翻译为俄语并覆盖原文，继续？')) return;
+    rcSetStatus('翻译中...');
+    try {
+      const data = await rcFetch('/ai/translate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: { content: state.content, version: state.version }, language: 'ru' })
+      });
+      state.content = data.content.content;
+      state.version = data.content.version;
+      state.selectedIndex = -1;
+      showBlocks();
+      renderCanvas();
+      rcSetStatus('翻译完成', 'ok');
+    } catch (error) {
+      rcSetStatus(error.message, 'error');
+    }
+  }
+
+  function rcPickImages() {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/png,image/jpeg,image/webp,image/gif';
+    input.multiple = true;
+    input.addEventListener('change', async () => {
+      const files = Array.from(input.files || []);
+      if (!files.length) return;
+      rcSetStatus('上传中 0/' + files.length);
+      try {
+        const form = new FormData();
+        files.forEach((file) => form.append('files', file));
+        const uploaded = await rcFetch('/upload', { method: 'POST', body: form });
+        rcSetStatus('排版中...');
+        const layout = await rcFetch('/layout', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ images: uploaded.urls, title: '' })
+        });
+        rcWidgets(layout.content, state.content.length ? 'append' : 'replace');
+        rcSetStatus('已插入 ' + files.length + ' 张图片', 'ok');
+      } catch (error) {
+        rcSetStatus(error.message, 'error');
+      }
+    });
+    input.click();
+  }
+
+  async function rcOpenTemplates() {
+    try {
+      const data = await rcFetch('/templates');
+      const old = document.getElementById('rcTplMask');
+      if (old) old.remove();
+      const mask = document.createElement('div');
+      mask.id = 'rcTplMask';
+      mask.style.cssText = 'position:fixed;inset:0;z-index:10020;background:rgba(15,23,42,.45);display:flex;align-items:center;justify-content:center;';
+      const rows = (data.list || []).map((item) =>
+        '<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid #eef2f7;">' +
+          '<div><div style="font-size:14px;color:#0f172a;">' + escapeHtml(item.name) + '</div>' +
+          '<div style="font-size:12px;color:#64748b;">' + (item.widgetCount || 0) + ' 个模块 · ' + escapeHtml(item.updatedAt || '') + '</div></div>' +
+          '<button type="button" data-load="' + item.id + '" style="padding:6px 12px;border:1px solid #d7dee8;background:#fff;border-radius:8px;cursor:pointer;">载入</button>' +
+        '</div>'
+      ).join('');
+      mask.innerHTML =
+        '<div style="width:min(92vw,640px);max-height:80vh;overflow:auto;background:#fff;border-radius:16px;padding:24px;">' +
+          '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">' +
+            '<h3 style="margin:0;font-size:18px;color:#0f172a;">富内容模板库</h3>' +
+            '<button id="rcTplSave" type="button" style="padding:7px 14px;border:none;background:#005bff;color:#fff;border-radius:8px;cursor:pointer;">保存当前为模板</button>' +
+          '</div>' +
+          '<p style="margin:0 0 10px;font-size:13px;color:#64748b;">载入模板会替换当前画布内容。</p>' +
+          (rows || '<div style="padding:18px 0;color:#94a3b8;font-size:13px;">还没有保存过模板</div>') +
+          '<div style="display:flex;justify-content:flex-end;margin-top:16px;"><button id="rcTplClose" type="button" style="padding:8px 16px;border:1px solid #d7dee8;background:#fff;border-radius:8px;cursor:pointer;">关闭</button></div>' +
+        '</div>';
+      document.body.appendChild(mask);
+      const close = () => mask.remove();
+      mask.querySelector('#rcTplClose').addEventListener('click', close);
+      mask.addEventListener('click', (event) => { if (event.target === mask) close(); });
+      mask.querySelectorAll('[data-load]').forEach((button) => {
+        button.addEventListener('click', async () => {
+          try {
+            const detail = await rcFetch('/templates/' + button.dataset.load);
+            const doc = detail.template.content || {};
+            state.content = Array.isArray(doc.content) ? doc.content : [];
+            state.version = doc.version || 0.3;
+            state.selectedIndex = -1;
+            close();
+            showBlocks();
+            renderCanvas();
+            rcSetStatus('模板已载入', 'ok');
+          } catch (error) {
+            rcSetStatus(error.message, 'error');
+          }
+        });
+      });
+      mask.querySelector('#rcTplSave').addEventListener('click', async () => {
+        const name = prompt('模板名称');
+        if (!name) return;
+        try {
+          await rcFetch('/templates', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: name, content: { content: state.content, version: state.version } })
+          });
+          close();
+          rcSetStatus('模板已保存', 'ok');
+        } catch (error) {
+          rcSetStatus(error.message, 'error');
+        }
+      });
+    } catch (error) {
+      rcSetStatus(error.message, 'error');
+    }
+  }
+
   // ===== postMessage 通信 =====
   window.addEventListener('message', (event) => {
     const msg = event.data || {};
@@ -2080,6 +2309,22 @@
     } else if (msg.type === 'GET_JSON') {
       const json = JSON.stringify({ content: state.content, version: state.version });
       event.source.postMessage({ type: 'JSON_RESULT', json, requestId: msg.requestId }, '*');
+    } else if (msg.type === 'PRODUCT_CONTEXT') {
+      state.productContext = msg.product || {};
+    } else if (msg.type === 'INSERT_IMAGES') {
+      state.productContext = state.productContext || {};
+      (async () => {
+        try {
+          const layout = await rcFetch('/layout', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ images: msg.images || [], title: msg.title || '' })
+          });
+          rcWidgets(layout.content, 'append');
+        } catch (error) {
+          rcSetStatus(error.message, 'error');
+        }
+      })();
     } else if (msg.type === 'PING') {
       event.source.postMessage({ type: 'PONG' }, '*');
     }
@@ -2090,6 +2335,7 @@
     renderWidgetList();
     showBlocks();
     renderCanvas();
+    rcSetupToolbar();
     window.parent.postMessage({ type: 'EDITOR_READY', widgetCount: state.content.length }, '*');
     log('Editor ready (visual mode)');
   }

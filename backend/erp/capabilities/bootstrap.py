@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+from .content_optimizer import content_optimizer_ports
 from .copy_generation import copy_generation_port
 from .image_generation import image_generation_port
 from .image_process import image_process_port
@@ -20,6 +21,7 @@ BUILTIN_PORTS = (
     copy_generation_port,
     pricing_calculate_port,
     ozon_payload_preflight_port,
+    *content_optimizer_ports,
 )
 
 

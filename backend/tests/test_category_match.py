@@ -1,7 +1,7 @@
 """类目匹配引擎测试（不调用真实 Ozon / AI）。"""
 from __future__ import annotations
 
-from erp.modules.category import matcher
+from erp.modules.category import ai_matcher, matcher
 from erp.modules.category.models import OzonCategory
 
 
@@ -43,8 +43,10 @@ def _seed_tree(session) -> None:
     session.flush()
 
 
-def test_match_without_category_falls_back(api_client):
+def test_match_without_category_falls_back(api_client, monkeypatch):
     """老版采集编辑器允许空来源类目：走标题兜底匹配而非 400。"""
+    # Never use the model configured in the running ERP for a category test.
+    monkeypatch.setattr(ai_matcher, "get_ai_config", lambda: {"api_key": ""})
     result = api_client.post(
         "/api/categories/match", json={"platform": "ozon", "title": "storage box"}
     )

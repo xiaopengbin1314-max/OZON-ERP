@@ -215,8 +215,19 @@ def get_store(store_pk: int, session: Session = Depends(get_session)) -> dict[st
 def update_store(store_pk: int, body: StoreUpdate, session: Session = Depends(get_session)) -> dict[str, Any]:
     _get_session_store(session, store_pk)
     updates = body.model_dump(exclude_none=True)
+    # 前端 camelCase → snake_case（UPDATE_FIELDS 用 snake_case）
     if "cookieHeader" in updates:
         updates["cookie_header"] = updates.pop("cookieHeader")
+    if "authStatus" in updates:
+        updates["auth_status"] = updates.pop("authStatus")
+    if "apiKey" in updates:
+        updates["api_key"] = updates.pop("apiKey")
+    if "authTime" in updates:
+        updates["auth_time"] = updates.pop("authTime")
+    if "todayLimit" in updates:
+        updates["today_limit"] = updates.pop("todayLimit")
+    if "accountId" in updates:
+        updates["account_id"] = updates.pop("accountId")
     try:
         store = service.update_store(session, store_pk, updates)
     except service.StoreError as exc:

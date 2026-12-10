@@ -31,10 +31,12 @@ import {
   ShieldAlert,
   ShieldOff,
   Sparkles,
+  Stamp,
   Star,
   Store,
   Tag,
   UploadCloud,
+  Wand2,
   XCircle,
 } from 'lucide-vue-next'
 
@@ -67,6 +69,8 @@ const ICONS: Record<string, Component> = {
   'x-circle': XCircle,
   receipt: Receipt,
   link: LinkIcon,
+  'wand-2': Wand2,
+  stamp: Stamp,
 }
 
 const route = useRoute()
@@ -220,7 +224,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeydown))
     ></div>
 
     <!-- 内容区 -->
-    <div class="relative flex flex-col flex-1 overflow-x-hidden overflow-y-auto">
+    <div class="relative flex flex-col flex-1 overflow-x-hidden overflow-y-auto" :class="{ 'online-workspace': route.path === '/online-products' }">
       <header
         class="sticky top-0 z-30 flex w-full items-center justify-between gap-4 border-b border-gray-200 bg-white/90 backdrop-blur-xl px-4 py-3.5 lg:px-6"
         id="header"
@@ -347,6 +351,11 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeydown))
 </template>
 
 <style scoped>
+/* 在线商品是有界表格工作区；其它页面沿用文档滚动。 */
+.online-workspace { min-width: 0; overflow: hidden; }
+.online-workspace > #header { flex-shrink: 0; }
+.online-workspace > #mainContent { display: flex; flex: 1; min-height: 0; max-width: none; padding: 12px 16px !important; overflow: hidden; }
+.online-workspace #pageContainer { display: flex; flex: 1; min-width: 0; min-height: 0; max-width: none; overflow: hidden; animation: none; }
 /* lucide-vue-next 渲染的 svg 对齐旧 data-lucide 图标的盒模型 */
 .menu-item-icon :deep(svg),
 .sidebar-store-icon :deep(svg),

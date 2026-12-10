@@ -28,6 +28,10 @@ from erp.capabilities.registry import (  # noqa: E402
 )
 
 EXPECTED_KEYS = (
+    "content_ai_image_set",
+    "content_batch_attributes",
+    "content_batch_image_render",
+    "content_batch_video",
     "copy_generation",
     "image_generation",
     "image_process",

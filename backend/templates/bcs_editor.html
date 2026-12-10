@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JSON富内容编辑器</title>
+<link rel="stylesheet" href="/api/rich_content/static/bcs_editor.css">
+</head>
+<body>
+<div class="bcs-app">
+  <header class="bcs-header">
+    <h1>JSON富内容编辑器</h1>
+    <span class="header-note">Ozon Rich Content Studio</span>
+  </header>
+
+  <div class="bcs-main">
+    <aside class="bcs-left">
+      <div class="left-head">
+        <h2>模块列表</h2>
+        <p>点击添加，或拖拽到画布</p>
+      </div>
+      <div class="module-scroll" id="moduleList"></div>
+      <section class="used-panel">
+        <div class="used-head">
+          <h3>使用中模块</h3>
+          <span id="usedCount">0</span>
+        </div>
+        <div id="usedList"></div>
+      </section>
+    </aside>
+
+    <main class="bcs-center">
+      <div class="canvas-shell">
+        <div class="bcs-canvas" id="canvas"></div>
+      </div>
+    </main>
+
+    <aside class="bcs-right">
+      <h2 class="right-title">属性编辑</h2>
+      <div class="seg" id="viewSeg">
+        <button type="button" class="active" data-view="desktop">PC 端</button>
+        <button type="button" data-view="mobile">移动端</button>
+      </div>
+      <div id="props">
+        <div class="prop-empty">
+          <svg viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/><path d="M8 9h8M8 13h5"/></svg>
+          请在画布中选择一个组件
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <footer class="bcs-footer">
+    <button class="btn ai" id="btnAi" type="button">AI 一键生成标题与描述</button>
+    <select class="btn" id="translateLang" title="目标语言">
+      <option value="ru">翻译为俄文</option>
+      <option value="en">翻译为英文</option>
+      <option value="de">翻译为德文</option>
+      <option value="zh">翻译为中文</option>
+    </select>
+    <button class="btn" id="btnTranslate" type="button">一键翻译标题与描述</button>
+    <button class="btn" id="btnSmartImages" type="button">智能处理图片</button>
+    <button class="btn" id="btnTemplates" type="button">模板使用</button>
+    <button class="btn danger" id="btnClear" type="button">一键清除</button>
+    <span class="footer-spacer"></span>
+    <span class="tool-status" id="toolStatus"></span>
+    <button class="btn" id="btnImport" type="button">导入 JSON</button>
+    <button class="btn" id="btnExport" type="button">导出 JSON</button>
+    <button class="btn" id="btnCopy" type="button">复制 JSON</button>
+    <button class="btn primary" id="btnSave" type="button">保存到字段</button>
+  </footer>
+</div>
+
+<input type="file" id="filePicker" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+<input type="file" id="jsonPicker" accept=".json,application/json" hidden>
+
+<div class="overlay" id="aiModal">
+  <div class="dialog">
+    <div class="dialog-head">
+      <h3>AI 生成标题与描述</h3>
+      <button class="x" type="button" data-close="aiModal">×</button>
+    </div>
+    <div class="dialog-body">
+      <p>根据当前商品信息生成 Ozon 富内容文案，并追加到画布。</p>
+      <div class="field">
+        <label>商品标题</label>
+        <input type="text" id="aiTitle" placeholder="例如：JINGBA 护膝">
+      </div>
+      <div class="field">
+        <label>卖点 / 描述</label>
+        <textarea id="aiDesc" placeholder="材质、尺寸、适用场景、认证等信息越多，生成结果越准确"></textarea>
+      </div>
+      <div class="field">
+        <label>目标语言</label>
+        <select id="aiLang">
+          <option value="ru">俄语</option>
+          <option value="en">英语</option>
+          <option value="de">德语</option>
+          <option value="zh">中文</option>
+        </select>
+      </div>
+    </div>
+    <div class="dialog-foot">
+      <button class="btn" type="button" data-close="aiModal">取消</button>
+      <button class="btn primary" id="aiRun" type="button">开始生成</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="tplModal">
+  <div class="dialog">
+    <div class="dialog-head">
+      <h3>模板库</h3>
+      <button class="x" type="button" data-close="tplModal">×</button>
+    </div>
+    <div class="dialog-body">
+      <div class="field">
+        <label>保存当前内容为新模板</label>
+        <div class="field-row">
+          <input type="text" id="tplName" maxlength="120" placeholder="模板名称">
+          <button class="btn" id="tplSave" type="button">保存</button>
+        </div>
+      </div>
+      <div class="tpl-list" id="tplList"></div>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="importModal">
+  <div class="dialog">
+    <div class="dialog-head">
+      <h3>导入 JSON</h3>
+      <button class="x" type="button" data-close="importModal">×</button>
+    </div>
+    <div class="dialog-body">
+      <p>粘贴 raShowcase 文档、raShowcase 数组或单个 widget。</p>
+      <textarea id="importText" placeholder='{"content":[...],"version":0.3}'></textarea>
+    </div>
+    <div class="dialog-foot">
+      <button class="btn" type="button" data-close="importModal">取消</button>
+      <button class="btn primary" id="importRun" type="button">导入到画布</button>
+    </div>
+  </div>
+</div>
+
+<input type="file" id="importFile" accept=".json,application/json" hidden>
+<div class="toast" id="toast"></div>
+
+<script src="/api/rich_content/static/bcs_editor.js"></script>
+</body>
+</html>

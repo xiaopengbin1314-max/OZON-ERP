@@ -51,24 +51,53 @@ class ImageEngineError(ValueError):
     pass
 
 
-def _font(size: int, family: str = "Arial"):
-    """尽量取系统字体；失败回退默认位图字体。"""
-    candidates = []
+# 覆盖中日韩的字体优先表（Windows 自带，按字形覆盖面排序）
+_CJK_FONTS = ("msyh.ttc", "msyhbd.ttc", "simhei.ttf", "simsun.ttc", "Deng.ttf")
+_LATIN_FONTS = ("arial.ttf", "DejaVuSans.ttf", "segoeui.ttf")
+
+
+def _needs_cjk(text: str) -> bool:
+    """文本里出现 CJK（含中文、日文假名、韩文）时需要 CJK 字体，否则会渲染成方块。"""
+    for ch in str(text or ""):
+        code = ord(ch)
+        if (
+            0x4E00 <= code <= 0x9FFF      # CJK 统一表意
+            or 0x3400 <= code <= 0x4DBF   # 扩展 A
+            or 0xF900 <= code <= 0xFAFF   # 兼容表意
+            or 0x3040 <= code <= 0x30FF   # 平假名/片假名
+            or 0xAC00 <= code <= 0xD7AF   # 韩文音节
+        ):
+            return True
+    return False
+
+
+def _font(size: int, family: str = "Arial", text: str = ""):
+    """尽量取系统字体；有 CJK 字符时优先用含中日韩字形的字体，避免渲染成方块。"""
+    candidates: list[str] = []
+    if _needs_cjk(text):
+        candidates += list(_CJK_FONTS)
     if family:
         candidates.append(family)
-    candidates += ["arial.ttf", "DejaVuSans.ttf", "msyh.ttc", "simhei.ttf"]
+    candidates += list(_LATIN_FONTS)
+    if not _needs_cjk(text):
+        candidates += list(_CJK_FONTS)
+
     windir = Path(r"C:\Windows\Fonts")
+    seen: set[str] = set()
     for name in candidates:
+        if name in seen:
+            continue
+        seen.add(name)
         for path in (Path(name), windir / name):
             try:
                 if path.is_file():
                     return ImageFont.truetype(str(path), size)
             except Exception:
                 continue
-            try:
-                return ImageFont.truetype(name, size)
-            except Exception:
-                continue
+        try:
+            return ImageFont.truetype(name, size)
+        except Exception:
+            continue
     return ImageFont.load_default()
 
 
@@ -127,7 +156,11 @@ def _draw_text_watermark(img: Image.Image, text: str, options: dict[str, Any]) -
 
     scale = min(img.width, img.height) / 500
     size = max(12, round(base_size * scale))
-    font = _font(size, font_family)
+    font = _font(size, font_family, text)
+    if weight >= 600:
+        bold = _font(size, "msyhbd.ttc" if _needs_cjk(text) else "arialbd.ttf", text)
+        if bold is not None:
+            font = bold
     fill_rgba = _hex_to_rgba(color, opacity)
 
     # 铺满：斜向平铺（对应 BCS 的 4x4 网格 + 旋转）

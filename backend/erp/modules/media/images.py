@@ -20,7 +20,7 @@ from typing import Any
 
 from ...core import config as core_config
 
-IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "webp", "gif"}
+IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "webp", "gif", "mp4"}
 _CONTENT_TYPE_EXT = {
     "image/jpeg": "jpg",
     "image/jpg": "jpg",
@@ -46,13 +46,35 @@ class ImageError(ValueError):
 # ---------- 存储后端 ----------
 
 
+def is_public_media_url(url: str) -> bool:
+    """Validate URL form and exclude local hosts; does not probe reachability."""
+    from ipaddress import ip_address
+
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = (parsed.hostname or "").rstrip(".").lower()
+        if parsed.scheme not in ("http", "https") or not host or parsed.username is not None:
+            return False
+        try:
+            address = ip_address(host)
+        except ValueError:
+            return "." in host and not host.endswith((".localhost", ".local"))
+        return address.is_global and not address.is_multicast
+    except ValueError:
+        return False
+
+
 def has_public_hosting() -> bool:
-    """是否配置了公网图片托管（自有域名或对象存储）。"""
-    if core_config.IMAGE_BASE_URL:
+    """是否具备公网素材托管配置；实际直链还需由 Ozon 下载验证。"""
+    if is_public_media_url(core_config.IMAGE_BASE_URL):
         return True
-    return (
-        core_config.OBJECT_STORAGE_TYPE == "qiniu" and bool(core_config.QINIU_ACCESS_KEY)
-    )
+    if core_config.MEDIA_UPLOAD_URL and is_public_media_url(
+        core_config.MEDIA_PUBLIC_BASE or core_config.IMAGE_BASE_URL
+    ):
+        return True
+    return (core_config.OBJECT_STORAGE_TYPE == "qiniu"
+            and all((core_config.QINIU_ACCESS_KEY, core_config.QINIU_SECRET_KEY, core_config.QINIU_BUCKET))
+            and is_public_media_url(core_config.QINIU_DOMAIN))
 
 
 def is_public_cdn_url(url: str) -> bool:
@@ -107,6 +129,95 @@ def _upload_to_qiniu(image_data: bytes, filename: str, domain: str) -> str | Non
         return None
 
 
+_UPLOAD_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+
+_MEDIA_CONTENT_TYPES = {
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "png": "image/png",
+    "webp": "image/webp",
+    "gif": "image/gif",
+    "mp4": "video/mp4",
+}
+
+
+def _upload_to_http(image_data: bytes, filename: str, ext: str) -> str | None:
+    """推送到自建图库/对象站，失败返回 None（调用方降级本地存储）。
+
+    两种形态共用一套配置：
+    - WebDAV/目录式：MEDIA_UPLOAD_URL 含 {filename}，按 MEDIA_UPLOAD_METHOD 直接写文件；
+    - 上传接口：MEDIA_UPLOAD_URL 固定，POST/PUT 一个 multipart 字段（MEDIA_UPLOAD_FIELD）。
+    返回的直链优先取响应里的 url/key/path，否则用 MEDIA_PUBLIC_BASE 拼。
+    """
+    endpoint = core_config.MEDIA_UPLOAD_URL
+    if not endpoint:
+        return None
+    method = core_config.MEDIA_UPLOAD_METHOD or "PUT"
+    content_type = _MEDIA_CONTENT_TYPES.get(ext, "application/octet-stream")
+    directory_style = "{filename}" in endpoint
+    url = endpoint.replace("{filename}", urllib.parse.quote(filename)) if directory_style else endpoint
+    if core_config.MEDIA_UPLOAD_QUERY:
+        extra = core_config.MEDIA_UPLOAD_QUERY.lstrip("?&")
+        url += ("&" if "?" in url else "?") + extra
+    # 目录式上传时，公开直链要沿用 URL 目录（如 /media/{filename} → <base>/media/<file>）。
+    path_prefix = urllib.parse.urlsplit(url).path.rsplit("/", 1)[0] + "/" if directory_style else "/"
+
+    if directory_style:
+        body = image_data
+        headers = {"Content-Type": content_type}
+    else:
+        boundary = "----GeekOzonBoundary" + uuid.uuid4().hex[:8]
+        body = (
+            f"--{boundary}\r\n".encode()
+            + f'Content-Disposition: form-data; name="{core_config.MEDIA_UPLOAD_FIELD}"; '
+            f'filename="{filename}"\r\n'.encode()
+            + f"Content-Type: {content_type}\r\n\r\n".encode()
+            + image_data
+            + b"\r\n"
+            + f"--{boundary}--\r\n".encode()
+        )
+        headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+    if core_config.MEDIA_UPLOAD_TOKEN:
+        header = core_config.MEDIA_UPLOAD_TOKEN_HEADER or "Authorization"
+        prefix = core_config.MEDIA_UPLOAD_TOKEN_PREFIX
+        headers[header] = f"{prefix}{core_config.MEDIA_UPLOAD_TOKEN}"
+    # 不少对象站前置 Cloudflare，会直接拦掉 Python-urllib 的默认 UA（403）。
+    headers.setdefault("User-Agent", _UPLOAD_USER_AGENT)
+    headers.setdefault("Accept", "application/json, */*")
+
+    request = urllib.request.Request(url, data=body, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=max(_DOWNLOAD_TIMEOUT, 120)) as response:
+            payload = response.read(4096).decode("utf-8", "ignore")
+    except Exception as exc:  # noqa: BLE001 - 网络异常统一降级
+        print(f"[图片存储] 自建图库上传失败，降级本地存储: {exc}")
+        return None
+
+    remote = ""
+    if payload.strip().startswith("{"):
+        try:
+            data = json.loads(payload)
+        except ValueError:
+            data = {}
+        for key in ("url", "key", "path", "filename", "data"):
+            value = data.get(key)
+            if isinstance(value, dict):
+                value = value.get("url") or value.get("key")
+            if isinstance(value, str) and value.strip():
+                remote = value.strip()
+                break
+    if remote.startswith(("http://", "https://")):
+        return remote
+    base = (core_config.MEDIA_PUBLIC_BASE or core_config.IMAGE_BASE_URL).rstrip("/")
+    if not base:
+        return None
+    path = remote.lstrip("/") or f"{path_prefix.lstrip('/')}{filename}"
+    return f"{base}/{path}"
+
+
 def save_image(image_data: bytes, ext: str = "jpg", base_url: str = "") -> str:
     """保存图片二进制，返回可访问 URL。
 
@@ -114,6 +225,11 @@ def save_image(image_data: bytes, ext: str = "jpg", base_url: str = "") -> str:
     """
     ext = ext if ext in IMAGE_EXTENSIONS else "jpg"
     filename = f"{uuid.uuid4().hex[:16]}.{ext}"
+
+    if core_config.OBJECT_STORAGE_TYPE == "http" or core_config.MEDIA_UPLOAD_URL:
+        url = _upload_to_http(image_data, filename, ext)
+        if url:
+            return url
 
     if core_config.OBJECT_STORAGE_TYPE == "qiniu":
         url = _upload_to_qiniu(image_data, filename, core_config.QINIU_DOMAIN)
@@ -233,6 +349,28 @@ def fetch_image_bytes(img_url: str) -> bytes | None:
         except OSError:
             return None
         return None
+    if img_url.startswith("/api/media/files/"):
+        # 素材库对外暴露的下载地址（media/router.py 的 /files/{filename}），
+        # 与 /uploads/ 指向同一目录。预览与上架改图都走这里取水印底图。
+        local = core_config.UPLOAD_DIR / img_url.rsplit("/", 1)[-1]
+        try:
+            if local.is_file():
+                return local.read_bytes()
+        except OSError:
+            return None
+        return None
+    if img_url.startswith(("http://", "https://")):
+        # 本机绝对地址（上传接口返回的是 http://127.0.0.1:5001/uploads/x.png）
+        # 直接读磁盘，避免自己 HTTP 请求自己造成的死锁/超时。
+        parsed = urllib.parse.urlparse(img_url)
+        if (parsed.hostname or "") in ("127.0.0.1", "localhost", "0.0.0.0"):
+            if parsed.path.startswith(("/uploads/", "/api/media/files/")):
+                local = core_config.UPLOAD_DIR / parsed.path.rsplit("/", 1)[-1]
+                try:
+                    if local.is_file():
+                        return local.read_bytes()
+                except OSError:
+                    return None
     if not img_url.startswith(("http://", "https://")):
         return None
     request = urllib.request.Request(img_url)

@@ -77,6 +77,7 @@ def test_sync_full_and_orphan_cleanup(api_client, monkeypatch):
     monkeypatch.setattr(ozon_client, "list_all_products", lambda **kw: [{"product_id": "1001"}, {"product_id": "1002"}])
     monkeypatch.setattr(ozon_client, "get_product_info_list", lambda ids, **kw: [_ozon_info(str(pid), f"offer-{pid}") for pid in ids])
     monkeypatch.setattr(ozon_client, "get_product_content_ratings", lambda *a, **kw: [{"sku": 5678, "rating": 88.5}])
+    monkeypatch.setattr(ozon_client, "get_product_stocks", lambda **kw: [])
 
     synced = api_client.post("/api/online-products/sync", json={"storeId": str(store["id"])}).json()
     assert synced["total"] == 2
@@ -98,6 +99,7 @@ def test_price_stock_push_and_single_sync(api_client, monkeypatch):
     monkeypatch.setattr(ozon_client, "list_all_products", lambda **kw: [{"product_id": "1001"}])
     monkeypatch.setattr(ozon_client, "get_product_info_list", lambda ids, **kw: [_ozon_info()])
     monkeypatch.setattr(ozon_client, "get_product_content_ratings", lambda *a, **kw: [])
+    monkeypatch.setattr(ozon_client, "get_product_stocks", lambda **kw: [])
     api_client.post("/api/online-products/sync", json={"storeId": str(store["id"])})
     item = api_client.get("/api/online-products").json()["list"][0]
 
@@ -136,6 +138,7 @@ def test_edit_data_reverse_and_submit(api_client, monkeypatch):
     monkeypatch.setattr(ozon_client, "list_all_products", lambda **kw: [{"product_id": "1001"}])
     monkeypatch.setattr(ozon_client, "get_product_info_list", lambda ids, **kw: [_ozon_info()])
     monkeypatch.setattr(ozon_client, "get_product_content_ratings", lambda *a, **kw: [])
+    monkeypatch.setattr(ozon_client, "get_product_stocks", lambda **kw: [])
     api_client.post("/api/online-products/sync", json={"storeId": str(store["id"])})
     item = api_client.get("/api/online-products").json()["list"][0]
 
@@ -173,6 +176,7 @@ def test_edit_data_reverse_and_submit(api_client, monkeypatch):
         ],
     )
     monkeypatch.setattr(ozon_client, "get_product_description", lambda *a, **kw: {"description": "商品描述"})
+    monkeypatch.setattr(ozon_client, "get_category_attributes", lambda *a, **kw: [])
     monkeypatch.setattr(
         "erp.modules.category.sync.get_category_tree_bilingual", lambda *a, **kw: []
     )
@@ -233,3 +237,53 @@ def test_edit_data_errors(api_client, db_session):
     assert api_client.get(f"/api/online-products/{item['id']}/edit-data").status_code == 401
     saved = api_client.put(f"/api/online-products/{item['id']}/edit-data", json={"skus": []})
     assert saved.status_code == 401
+
+def test_per_warehouse_stock_and_price_detail_sync(api_client, monkeypatch):
+    """BCS 口径：分仓 stocks_json + 同步回填 price_detail + 按仓推送库存。"""
+    store = _create_active_store(api_client)
+    info = _ozon_info()
+    info["stocks"] = {"stocks": [
+        {"present": 5000, "warehouse_id": 11, "name": "OGL"},
+        {"present": 0, "warehouse_id": 22, "name": "ural", "type": "rFBS"},
+    ]}
+    monkeypatch.setattr(ozon_client, "list_all_products", lambda **kw: [{"product_id": "1001"}])
+    monkeypatch.setattr(ozon_client, "get_product_info_list", lambda ids, **kw: [info])
+    monkeypatch.setattr(ozon_client, "get_product_content_ratings", lambda *a, **kw: [])
+    monkeypatch.setattr(ozon_client, "get_product_stocks", lambda **kw: [{"product_id": 1001, "offer_id": "offer-1", "stocks": [{"type": "fbs", "present": 5000, "warehouse_ids": []}, {"type": "rfbs", "present": 0, "warehouse_ids": []}]}])
+    monkeypatch.setattr(ozon_client, "list_warehouses", lambda **kw: {"warehouses": [{"warehouse_id": 11, "name": "OGL", "status": "created", "warehouse_type": "ogl"}, {"warehouse_id": 22, "name": "ural", "status": "created", "warehouse_type": "rfbs", "is_rfbs": True}]})
+    monkeypatch.setattr(ozon_client, "get_product_prices", lambda **kw: [{
+        "offer_id": "offer-1", "product_id": 1001,
+        "price": {"price": "1200", "old_price": "1500", "marketing_seller_price": "1180", "min_price": "1100", "currency_code": "CNY", "auto_action_enabled": True},
+        "commissions": {},
+        "price_indexes": {"color_index": "COLOR_INDEX_RED", "external_index_data": {"min_price": 900}},
+        "marketing_actions": {"current_period_to": "2026-12-18 12:59"},
+    }])
+    api_client.post("/api/online-products/sync", json={"storeId": str(store["id"])})
+    item = api_client.get("/api/online-products").json()["list"][0]
+    assert item["stock"] == 5000
+    stocks = {s["warehouseId"]: s for s in item["stocks"]}
+    assert stocks["11"]["stock"] == 5000 and stocks["11"]["name"] == "OGL"
+    assert stocks["22"]["stock"] == 0 and stocks["22"]["mode"] == "rFBS"
+    assert stocks["11"]["mode"] == "OGL" and stocks["22"]["name"] == "ural"
+    assert item["skuId"] == "5678"
+    detail = item["priceDetail"]
+    assert detail["promoPrice"] == 1180 and detail["competitorPrice"] == 900
+    assert detail["minPrice"] == 1100 and detail["priceIndexColor"] == "COLOR_INDEX_RED"
+
+    monkeypatch.setattr(ozon_client, "list_warehouses", lambda **kw: {"warehouses": [
+        {"warehouse_id": 11, "name": "OGL", "status": "created", "warehouse_type": "ogl"},
+        {"warehouse_id": 22, "name": "ural", "status": "created", "warehouse_type": "rfbs", "is_rfbs": True},
+    ]})
+    wh = api_client.get(f"/api/online-products/{item['id']}/warehouses").json()
+    assert wh["totalStock"] == 5000
+    assert {w["warehouseId"]: w["stock"] for w in wh["warehouses"]} == {"11": 5000, "22": 0}
+    assert {w["warehouseId"]: w["mode"] for w in wh["warehouses"]} == {"11": "OGL", "22": "rFBS"}
+
+    sent = {}
+    monkeypatch.setattr(ozon_client, "update_stocks", lambda items, **kw: sent.update(items=items) or {})
+    pushed = api_client.put(f"/api/online-products/{item['id']}/stock", json={"stocks": [
+        {"warehouseId": "11", "stock": 4000}, {"warehouseId": "22", "stock": 5},
+    ]})
+    assert pushed.status_code == 200
+    assert pushed.json()["stock"] == 4005
+    assert {i["warehouse_id"]: i["stock"] for i in sent["items"]} == {"11": 4000, "22": 5}

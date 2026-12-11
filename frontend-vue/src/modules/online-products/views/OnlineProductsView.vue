@@ -1054,15 +1054,17 @@ onBeforeUnmount(() => {
             </td>
             <td class="numeric">{{ row.sales > 0 ? row.sales : '-' }}</td>
             <td class="stock-col bcs-stock" :class="{ warn: row.stock > 0 && row.stock <= 10 }">
-              <div class="bcs-stock-total">
-                <span>{{ row.stock }}</span>
-                <button class="bcs-stock-edit" title="修改库存（按仓库）" @click="openStockEdit(row)"><Pencil :size="12" /></button>
+              <div class="bcs-stock-inner">
+                <div class="bcs-stock-total">
+                  <span>{{ row.stock }}</span>
+                  <button class="bcs-stock-edit" title="修改库存（按仓库）" @click="openStockEdit(row)"><Pencil :size="12" /></button>
+                </div>
+                <div v-for="w in stockPreview(row)" :key="w.warehouseId" class="bcs-stock-warehouse">
+                  <span class="bcs-wh-name" :title="w.name">{{ w.name }}</span>
+                  <span class="bcs-wh-num">{{ w.stock }}</span>
+                </div>
+                <button v-if="hasMoreStocks(row)" class="bcs-stock-more" @click="openStockDetail(row)">查看更多</button>
               </div>
-              <div v-for="w in stockPreview(row)" :key="w.warehouseId" class="bcs-stock-warehouse">
-                <span class="bcs-wh-name" :title="w.name">{{ w.name }}</span>
-                <span class="bcs-wh-num">{{ w.stock }}</span>
-              </div>
-              <button v-if="hasMoreStocks(row)" class="bcs-stock-more" @click="openStockDetail(row)">查看更多</button>
             </td>
             <td><span class="cat" :title="categoryPath(row.category)">{{ categoryPath(row.category) || '-' }}</span></td>
             <td><span class="badge">{{ row.store || '-' }}</span></td>
@@ -1535,7 +1537,9 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:#1a73e8;box-sh
 .bcs-index.mid{color:#ff7d00}
 .bcs-index.bad{color:#f53c14}
 .bcs-no-index{font-size:12px;color:#c9cdd4}
-.bcs-stock{position:relative;display:flex;flex-direction:column;align-items:center;gap:3px;white-space:nowrap;font-size:12px;padding:10px;text-align:center}
+/* td 保持 table-cell，vertical-align:middle 才能在整行高度内上下居中；列内排版交给内层 flex。 */
+.bcs-stock{position:relative;vertical-align:middle;white-space:nowrap;font-size:12px;padding:10px;text-align:center}
+.bcs-stock-inner{display:flex;flex-direction:column;align-items:center;gap:3px}
 th.stock-col{padding-left:10px;padding-right:10px;text-align:center}
 .bcs-stock-total{display:flex;align-items:center;justify-content:center;gap:4px;padding-right:0;font-size:13px;font-weight:600;color:#222}
 .bcs-stock-total .out{color:#f53c14}

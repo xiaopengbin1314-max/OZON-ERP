@@ -1,0 +1,80 @@
+/*
+ * 样式入口：完全复刻旧前端（frontend/）的视觉。
+ * 顺序刻意与旧 index.html 的级联一致：
+ *   Tailwind 主题/工具类 → 旧 css 五件套 → 旧 index.html 内联覆盖
+ * 旧代码里靠 !important / ID 选择器压过工具类的规则依然生效。
+ * 注意：不引入 Tailwind preflight，沿用旧 reset.css（与旧版一致）。
+ */
+@import "tailwindcss/theme.css";
+@import "tailwindcss/utilities.css";
+
+@import "./legacy/variables.css";
+@import "./legacy/reset.css";
+@import "./legacy/layout.css";
+@import "./legacy/components.css";
+@import "./legacy/pages.css";
+@import "./legacy/shell-overrides.css";
+
+/* Tailwind v4 主题令牌：数值取自旧 index.html 的 tailwind.config（TailAdmin 色板） */
+@theme {
+  --color-brand-25: #f2f7ff;
+  --color-brand-50: #ecf3ff;
+  --color-brand-100: #dde9ff;
+  --color-brand-200: #c2d6ff;
+  --color-brand-300: #93c5fd;
+  --color-brand-400: #60a5fa;
+  --color-brand-500: #2563eb;
+  --color-brand-600: #1d4ed8;
+  --color-brand-700: #1d4ed8;
+  --color-brand-800: #1e40af;
+  --color-brand-900: #1e3a8a;
+  --color-brand-950: #172554;
+
+  --color-gray-25: #fcfcfd;
+  --color-gray-50: #f9fafb;
+  --color-gray-100: #f2f4f7;
+  --color-gray-200: #e4e7ec;
+  --color-gray-300: #d0d5dd;
+  --color-gray-400: #98a2b3;
+  --color-gray-500: #667085;
+  --color-gray-600: #475467;
+  --color-gray-700: #344054;
+  --color-gray-800: #1d2939;
+  --color-gray-900: #101828;
+  --color-gray-950: #0c111d;
+  --color-gray-dark: #1a2231;
+
+  --color-success-500: #12b76a;
+  --color-error-500: #f04438;
+  --color-warning-400: #fdb022;
+  --color-warning-500: #f79009;
+
+  --shadow-theme-xs: 0px 1px 2px 0px rgba(16, 24, 40, 0.05);
+  --shadow-theme-sm: 0px 1px 3px 0px rgba(16, 24, 40, 0.1), 0px 1px 2px 0px rgba(16, 24, 40, 0.06);
+  --shadow-theme-md: 0px 4px 8px -2px rgba(16, 24, 40, 0.1), 0px 2px 4px -2px rgba(16, 24, 40, 0.06);
+  --shadow-theme-lg: 0px 12px 16px -4px rgba(16, 24, 40, 0.08), 0px 4px 6px -2px rgba(16, 24, 40, 0.03);
+  --shadow-theme-xl: 0px 20px 24px -4px rgba(16, 24, 40, 0.08), 0px 8px 8px -4px rgba(16, 24, 40, 0.03);
+}
+
+/* 强制浅色：旧 variables.css 里的 prefers-color-scheme:dark 会把业务变量翻成深色，
+   而 Tailwind 的浅色工具类不跟随，半新半旧界面会黑白混杂。
+   在旧变量之后按同条件重新声明浅色值（级联靠后即生效），旧前端默认观感保持不变。 */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg-body: #f5f6f8;
+    --bg-card: #ffffff;
+    --bg-input: #f3f4f7;
+    --bg-secondary: #f7f8fa;
+    --bg-hover: #f3f4f7;
+    --text-primary: #0f172a;
+    --text-secondary: #475569;
+    --text-tertiary: #94a3b8;
+    --border-color: #e5e7eb;
+    --border-color-light: #eef0f4;
+    --border-color-lighter: #f3f4f7;
+    --divider-color: #eef2f6;
+    --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.03);
+    --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.06), 0 2px 4px rgba(15, 23, 42, 0.04);
+    --shadow-lg: 0 12px 32px rgba(15, 23, 42, 0.1), 0 4px 8px rgba(15, 23, 42, 0.06);
+  }
+}

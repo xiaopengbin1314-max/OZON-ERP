@@ -63,6 +63,13 @@
         let json;
         try { json = JSON.parse(text); }
         catch (_) { json = { code: -1, msg: '响应非 JSON: ' + text.slice(0, 200), data: null }; }
+        // 新 FastAPI 返回直接 JSON，统一包装成旧扩展使用的 code/msg/data 合同。
+        // 这样插件业务模块无需同时维护两套响应解析。
+        if (res.ok && json && json.code === undefined) {
+          json = { code: 200, msg: json.message || '操作成功', data: json };
+        } else if (!res.ok && json && json.code === undefined) {
+          json = { code: res.status, msg: json.detail || json.message || '请求失败', data: null };
+        }
         return json;
       } catch (err) {
         const timedOut = !!(timeoutController && timeoutController.signal.aborted);
@@ -124,12 +131,12 @@
 
     /** 读取定价配置 */
     fetchPricing: function () {
-      return this.get('/api/config/pricing');
+      return this.get('/api/pricing/config');
     },
 
     /** 更新定价配置 */
     updatePricing: function (config) {
-      return this.put('/api/config/pricing', config);
+      return this.put('/api/pricing/config', config);
     },
 
     /** 定价计算 */
@@ -185,12 +192,12 @@
 
     /** 水印模板 - 列表 */
     fetchWatermarkTemplates: function () {
-      return this.get('/api/watermark/templates');
+      return this.get('/api/media/watermark/templates');
     },
 
     /** 汇率 */
     fetchExchangeRate: function () {
-      return this.get('/api/exchange_rate');
+      return this.get('/api/pricing/exchange-rate');
     },
   };
 

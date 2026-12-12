@@ -16,7 +16,7 @@
   const ApiClient = G.core && G.core.ApiClient;
 
   /** ERP 后端地址 */
-  const ERP_URL = 'http://localhost:5000/';
+  const ERP_URL = 'http://127.0.0.1:5001/';
 
   /** 宿主元素 ID */
   const HOST_ID = 'geekozon-floating-bar-host';
@@ -978,7 +978,7 @@
     async _postCookiesToBackend(cookies) {
       try {
         const Config = G.core && G.core.Config;
-        const baseUrl = Config ? await Config.getApiBaseUrl() : 'http://localhost:5000';
+        const baseUrl = Config ? await Config.getApiBaseUrl() : 'http://127.0.0.1:5001';
         const resp = await fetch(baseUrl + '/api/stores/set_cookies', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

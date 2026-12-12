@@ -29,7 +29,7 @@
     try {
       const base = await Config.getApiBaseUrl();
       document.getElementById('apiBaseUrl').textContent = base;
-      const resp = await fetch(base + '/api/config/pricing', { method: 'GET' });
+      const resp = await fetch(base + '/api/pricing/config', { method: 'GET' });
       if (resp.ok) {
         el.innerHTML = statusHtml('运行正常', 'ok');
       } else {

@@ -1208,15 +1208,15 @@ onBeforeUnmount(() => {
 
     <!-- 修改库存（BCS 同款：按仓库编辑 + 总库存汇总） -->
     <div v-if="stockEditItem" class="overlay" @click.self="stockEditItem = null">
-      <section class="dialog bcs-stock-dialog" role="dialog" aria-modal="true">
+      <section class="dialog bcs-stock-dialog bcs-stock-edit-dialog" role="dialog" aria-modal="true">
         <header><h2>修改库存</h2><button class="x" @click="stockEditItem = null">×</button></header>
         <div class="bcs-stock-meta">
           <span>货号：{{ stockEditItem.ozonOfferId || stockEditItem.sku || '-' }}</span>
           <span>SKU：{{ stockEditItem.ozonSkuId || stockEditItem.skuId || stockEditItem.sku || '-' }}</span>
         </div>
         <div class="dialog-body">
-          <table class="bcs-stock-table">
-            <colgroup><col style="width:160px" /><col style="width:241px" /><col style="width:200px" /><col /></colgroup>
+          <table class="bcs-stock-table bcs-stock-edit-table">
+            <colgroup><col style="width:24%" /><col style="width:30%" /><col style="width:25%" /><col style="width:21%" /></colgroup>
             <thead><tr><th>店铺</th><th>仓库-模式</th><th>库存</th><th>总库存</th></tr></thead>
             <tbody>
               <tr v-for="(w, i) in stockEditRows" :key="w.warehouseId">
@@ -1564,4 +1564,21 @@ th.stock-col{padding-left:10px;padding-right:10px;text-align:center}
 .bcs-stock-wh{color:#333}
 .bcs-stock-total-cell{text-align:center;vertical-align:middle;font-weight:700}
 .bcs-stock-table .empty{text-align:center;color:#86909c;padding:18px 8px}
+/* 修改库存弹窗（参照 BCS 目标图）：约 680px、带完整边框的四列表格，文字全部居中；仅作用于编辑弹窗，不影响「库存明细」。 */
+.bcs-stock-edit-dialog{width:min(680px,94vw)}
+.bcs-stock-edit-dialog .dialog-body{padding:12px 24px 14px}
+.bcs-stock-edit-dialog .dialog-foot{padding:12px 20px 16px;gap:8px}
+.bcs-stock-edit-dialog .dialog-foot .btn{padding:6px 18px;font-size:13px;border-radius:4px}
+.bcs-stock-edit-dialog .dialog-foot .btn:not(.primary){border-color:#1a73e8;color:#1a73e8;background:#fff}
+.bcs-stock-edit-dialog .dialog-foot .btn:not(.primary):hover:not(:disabled){background:#eaf2fe}
+.bcs-stock-edit-dialog .bcs-stock-meta{padding:10px 24px 0;font-size:12px;color:#86909c}
+.bcs-stock-edit-table{border:1px solid #d9dee6;border-radius:2px}
+.bcs-stock-edit-table th{background:#f2f4f7;color:#333;font-weight:600;font-size:13px;line-height:20px;padding:10px 8px;border:1px solid #d9dee6;text-align:center}
+.bcs-stock-edit-table td{padding:12px 8px;border:1px solid #d9dee6;text-align:center;vertical-align:middle}
+.bcs-stock-edit-table td.bcs-stock-store,.bcs-stock-edit-table td.bcs-stock-wh{padding-left:8px;padding-right:8px;text-align:center}
+.bcs-stock-edit-table .bcs-stock-input-wrap{width:min(150px,86%);height:32px;border-color:#c9cdd4}
+.bcs-stock-edit-table .bcs-stock-input{height:30px;padding:0 10px;text-align:left}
+.bcs-stock-edit-table .bcs-stock-unit{flex:0 0 34px;font-size:13px;color:#333}
+.bcs-stock-edit-table .bcs-stock-total-cell{text-align:center;font-weight:700}
+.bcs-stock-edit-table .empty{text-align:center;color:#86909c}
 </style>
